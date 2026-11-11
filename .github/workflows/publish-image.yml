@@ -1,0 +1,73 @@
+# Builds this service's Docker image and publishes it to GitHub Container Registry.
+# Runs only when a tag is pushed. Branch pushes and pull requests do not start it.
+#
+# GitHub runs this file only from the root of a repository, so this service folder must be its own repository.
+# Tagging 0.0.1 publishes version 0.0.1. Tagging v0.0.1 publishes both 0.0.1 and v0.0.1.
+# Steps and first-run notes are in the deployment guide, section 11.
+
+name: Publish image
+
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: choice-tally-sync-service
+
+jobs:
+  publish:
+    name: Build and publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out the tagged code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Registry names must be lowercase, and the GitHub account name is not
+      - name: Work out the image name
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: echo "name=ghcr.io/${OWNER,,}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # No "latest": Argo CD deploys an exact version, so a rollback is a change of version in Git
+      - name: Work out the image tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.image.outputs.name }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=ref,event=tag
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

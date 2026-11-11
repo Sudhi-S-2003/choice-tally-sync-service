@@ -1,0 +1,216 @@
+// Tally's XML, written and read: ported from the demo's services/tally/xml.ts. The writing helpers and the envelope follow
+// the research toolkit; the reader is a small, dependency-free one, enough to read our own vouchers back, Tally's replies and
+// the agent's exports. Pure: no I/O.
+import { round2 } from './calc';
+
+export interface ParsedLedgerLine {
+  ledger: string;
+  amount: number;
+  party: boolean;
+  bills: { name: string; type: string; amount: number }[];
+}
+
+export interface ParsedStockLine {
+  item: string;
+  /** Stock coming in is positive, stock leaving is negative. */
+  qty: number;
+  unit: string;
+  /** The line's AMOUNT in Tally's sign. */
+  amount: number;
+  /** The ledger of its accounting allocation (sales and purchases), which carries the same amount. */
+  ledger: string | null;
+}
+
+export interface ParsedVoucher {
+  voucherType: string;
+  number: string | null;
+  date: string;
+  party: string | null;
+  narration: string | null;
+  ledgers: ParsedLedgerLine[];
+  stock: ParsedStockLine[];
+}
+
+export const esc = (v: string | number) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+
+/** `<NAME>value</NAME>`, or nothing for empty values (Tally treats an empty tag as "clear this field"). */
+export const tag = (name: string, value: string | number | null | undefined) => (value === null || value === undefined || value === '' ? '' : `<${name}>${esc(value)}</${name}>`);
+
+/** 2026-10-16 → 20261016. */
+export const tallyDate = (iso: string) => iso.replace(/-/g, '');
+export const isoDate = (d: string) => (/^\d{8}$/.test(d) ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : d);
+export const amt = (n: number) => n.toFixed(2);
+
+export type ImportReport = 'Vouchers' | 'All Masters';
+
+/** The envelope every request names its company in: without it, data goes to whichever company is active in Tally. */
+export function importEnvelope(company: string, report: ImportReport, messages: string) {
+  return (
+    `<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Import</TALLYREQUEST><TYPE>Data</TYPE><ID>${report}</ID></HEADER>` +
+    `<BODY><DESC><STATICVARIABLES><SVCURRENTCOMPANY>${esc(company)}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>` +
+    `<DATA><TALLYMESSAGE xmlns:UDF="TallyUDF">${messages}</TALLYMESSAGE></DATA></BODY></ENVELOPE>`
+  );
+}
+
+export interface XmlNode {
+  tag: string;
+  attrs: Record<string, string>;
+  text: string;
+  children: XmlNode[];
+}
+
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
+export const decode = (s: string) =>
+  s.replace(/&(#x[0-9a-f]+|#\d+|\w+);/gi, (m, e: string) => {
+    if (e[0] === '#') {
+      const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+      // Tally writes &#4; ("not set") and other control characters that XML 1.0 forbids: drop them.
+      return code < 32 && code !== 9 && code !== 10 && code !== 13 ? '' : String.fromCodePoint(code);
+    }
+    return ENTITIES[e] ?? m;
+  });
+
+const ATTR = /([\w:.-]+)\s*=\s*"([^"]*)"/g;
+
+/** Parse one XML fragment (a single `<VOUCHER>…</VOUCHER>`, say) into a tree. Not a general parser: no CDATA, no DTD. */
+export function parseXml(xml: string): XmlNode {
+  const root: XmlNode = { tag: '#root', attrs: {}, text: '', children: [] };
+  const stack: XmlNode[] = [root];
+  const re = /<(\/?)([\w:.-]+)((?:\s+[\w:.-]+\s*=\s*"[^"]*")*)\s*(\/?)>|<\?[^>]*\?>|<!--[\s\S]*?-->|([^<]+)/g;
+  for (const m of xml.matchAll(re)) {
+    const [, close, name, attrs, selfClose, text] = m;
+    const top = stack[stack.length - 1];
+    if (text !== undefined) top.text += decode(text);
+    else if (!name) continue;
+    else if (close) {
+      if (top.tag !== name) throw new Error(`XML: </${name}> closes <${top.tag}>`);
+      top.text = top.text.trim();
+      stack.pop();
+    } else {
+      const node: XmlNode = { tag: name, attrs: {}, text: '', children: [] };
+      for (const a of (attrs ?? '').matchAll(ATTR)) node.attrs[a[1]] = decode(a[2]);
+      top.children.push(node);
+      if (!selfClose) stack.push(node);
+    }
+  }
+  if (stack.length !== 1) throw new Error(`XML: <${stack[stack.length - 1].tag}> not closed`);
+  return root.children.length === 1 ? root.children[0] : root;
+}
+
+export const kids = (n: XmlNode, name: string) => n.children.filter((c) => c.tag === name);
+export const val = (n: XmlNode | undefined, name: string) => (n ? n.children.find((c) => c.tag === name)?.text ?? '' : '');
+export const filled = (n: XmlNode, name: string) => kids(n, name).filter((c) => c.children.length > 0 || c.text !== '');
+
+/** Every node named `name` anywhere below `n`, depth first. */
+export function findAll(n: XmlNode, name: string, out: XmlNode[] = []): XmlNode[] {
+  for (const c of n.children) {
+    if (c.tag === name) out.push(c);
+    else findAll(c, name, out);
+  }
+  return out;
+}
+
+const DEFAULTS = new Set(['', 'No', '0', 'Not Applicable', '-1', '0.00']);
+
+/** Every element path below `n` that carries a non-default value. */
+export function filledPaths(n: XmlNode, prefix = '', out = new Set<string>()): Set<string> {
+  for (const c of n.children) {
+    const p = prefix ? `${prefix}/${c.tag}` : c.tag;
+    const before = out.size;
+    if (c.children.length) filledPaths(c, p, out);
+    if (out.size > before || (!c.children.length && !DEFAULTS.has(c.text.trim()))) out.add(p);
+  }
+  return out;
+}
+
+/** Number in a Tally value: ` 12.500 Kg` → 12.5, `141.00/Kg` → 141, `-1,234.50` → -1234.5. */
+export const num = (s: string) => {
+  const m = /-?[\d,]*\.?\d+/.exec(s ?? '');
+  return m ? Number(m[0].replace(/,/g, '')) : 0;
+};
+
+export const LEDGER_LISTS = ['LEDGERENTRIES.LIST', 'ALLLEDGERENTRIES.LIST'];
+export const INV_LISTS = ['ALLINVENTORYENTRIES.LIST', 'INVENTORYENTRIESIN.LIST', 'INVENTORYENTRIESOUT.LIST'];
+
+/** Σ ledger lines + Σ accounting allocations: 0 for every voucher Tally accepts (mapping §3's sign rule). */
+export function voucherBalance(v: XmlNode) {
+  let s = 0;
+  for (const l of LEDGER_LISTS.flatMap((x) => filled(v, x))) s += num(val(l, 'AMOUNT'));
+  for (const i of INV_LISTS.flatMap((x) => filled(v, x))) for (const a of filled(i, 'ACCOUNTINGALLOCATIONS.LIST')) s += num(val(a, 'AMOUNT'));
+  return round2(s) || 0;
+}
+
+/** A voucher node as the console shows it and the read-back compares it. */
+export function parseVoucherNode(v: XmlNode): ParsedVoucher {
+  const ledgers: ParsedLedgerLine[] = LEDGER_LISTS.flatMap((x) => filled(v, x)).map((l) => ({
+    ledger: val(l, 'LEDGERNAME'),
+    amount: num(val(l, 'AMOUNT')),
+    party: val(l, 'ISPARTYLEDGER') === 'Yes',
+    bills: filled(l, 'BILLALLOCATIONS.LIST').map((b) => ({ name: val(b, 'NAME'), type: val(b, 'BILLTYPE'), amount: num(val(b, 'AMOUNT')) })),
+  }));
+  const stock: ParsedStockLine[] = INV_LISTS.flatMap((x) => filled(v, x)).map((i) => {
+    const m = /(-?[\d.]+)\s+(\S+)/.exec(val(i, 'ACTUALQTY'));
+    const qty = m ? Number(m[1]) : 0;
+    // On a sale and a Stock Journal's out list stock leaves; a purchase, a credit note and the in list bring it in.
+    const inward = val(i, 'ISDEEMEDPOSITIVE') === 'Yes';
+    return {
+      item: val(i, 'STOCKITEMNAME'),
+      qty: inward ? qty : -qty,
+      unit: m?.[2] ?? /(\S+)$/.exec(val(i, 'BILLEDQTY'))?.[1] ?? '',
+      amount: num(val(i, 'AMOUNT')),
+      ledger: val(filled(i, 'ACCOUNTINGALLOCATIONS.LIST')[0], 'LEDGERNAME') || null,
+    };
+  });
+  return {
+    voucherType: v.attrs.VCHTYPE ?? val(v, 'VOUCHERTYPENAME'),
+    number: val(v, 'VOUCHERNUMBER') || null,
+    date: isoDate(val(v, 'DATE')),
+    party: val(v, 'PARTYLEDGERNAME') || null,
+    narration: val(v, 'NARRATION') || null,
+    ledgers,
+    stock,
+  };
+}
+
+/** A voucher as the console shows it and the nightly check counts it. */
+export function parseVoucher(xml: string): ParsedVoucher {
+  return parseVoucherNode(parseXml(xml));
+}
+
+/** Ledger-side value of a voucher: the party line's amount, or the larger side of an accounting voucher, or stock value. */
+export function voucherTotal(p: ParsedVoucher) {
+  const party = p.ledgers.filter((l) => l.party);
+  const debit = round2(p.ledgers.filter((l) => l.amount < 0).reduce((s, l) => s - l.amount, 0));
+  if (p.ledgers.length) return p.stock.some((s) => s.ledger) && party.length ? round2(Math.abs(party[0].amount)) : debit;
+  return round2(p.stock.filter((s) => s.amount > 0).reduce((s, l) => s + l.amount, 0) || p.stock.reduce((s, l) => s + Math.abs(l.amount), 0));
+}
+
+/** Comparison key: order of lines does not matter, narration does not count. */
+export function voucherKey(p: ParsedVoucher) {
+  const bills = (b: ParsedLedgerLine['bills']) => [...b].map((x) => `${x.type}|${x.name}|${round2(x.amount)}`).sort();
+  return JSON.stringify({
+    t: p.voucherType,
+    n: p.number,
+    d: p.date,
+    l: [...p.ledgers].map((l) => [l.ledger, round2(l.amount), bills(l.bills)]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+    s: [...p.stock].map((s) => [s.item, s.qty, round2(s.amount)]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+  });
+}
+
+/** The voucher as plain debit and credit lines: what the job view shows above the XML. */
+export function plainLines(p: ParsedVoucher) {
+  const rows: { label: string; detail: string | null; debit: number | null; credit: number | null }[] = [];
+  for (const s of p.stock) {
+    if (s.ledger) continue;
+    rows.push({ label: s.item, detail: `${s.qty > 0 ? 'in' : 'out'} ${Math.abs(s.qty)} ${s.unit}`, debit: s.amount < 0 ? -s.amount : null, credit: s.amount > 0 ? s.amount : null });
+  }
+  for (const s of p.stock) {
+    if (!s.ledger) continue;
+    rows.push({ label: `${s.ledger} · ${s.item}`, detail: `${Math.abs(s.qty)} ${s.unit}`, debit: s.amount < 0 ? -s.amount : null, credit: s.amount > 0 ? s.amount : null });
+  }
+  for (const l of p.ledgers) {
+    rows.push({ label: l.ledger, detail: l.bills.map((b) => `${b.type} ${b.name}`).join(', ') || null, debit: l.amount < 0 ? -l.amount : null, credit: l.amount > 0 ? l.amount : null });
+  }
+  return rows;
+}

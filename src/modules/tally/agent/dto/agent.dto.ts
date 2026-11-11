@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsBoolean, IsDefined, IsIn, IsInt, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf, ValidateNested } from 'class-validator';
 import { SAFE_ID } from '../../../../common/dto/list-query';
 
 /** At most 5 MB of Tally's XML in one body (agent protocol sections 5 and 10). */
@@ -30,7 +30,9 @@ export class HelloDto {
   @IsString() @MaxLength(20) @Matches(/^\d+\.\d+\.\d+$/, { message: 'agentVersion must look like 1.0.0' }) agentVersion!: string;
   @IsOptional() @IsString() @MaxLength(100) machine?: string;
   @IsOptional() @IsString() @MaxLength(40) clock?: string;
-  @ValidateNested() @Type(() => HelloTallyDto) tally!: HelloTallyDto;
+  // @ValidateNested alone skips a missing value, so without @IsDefined a hello with no tally block reached the service and
+  // failed there with 500 (API test, 11 Nov 2026). It is required, as the protocol says
+  @IsDefined() @IsObject() @ValidateNested() @Type(() => HelloTallyDto) tally!: HelloTallyDto;
   @IsOptional() @IsObject() journal?: { inFlight?: { jobId?: string; attemptId?: string; step?: string; state?: string } | null };
 }
 

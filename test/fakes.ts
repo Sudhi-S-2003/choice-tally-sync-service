@@ -130,6 +130,16 @@ class FakeModel {
     return Object.fromEntries(keys.map((k) => [k, f[k]]));
   }
 
+  /**
+   * A new row's unique key, as the database checks it on insert. Never the row's own fresh id (key() would pick that, and no
+   * row would ever clash): the model's unique columns, so a second row with the same key is P2002, or skipped by skipDuplicates.
+   */
+  private clashes(row: Row): boolean {
+    const keys = KEYS[this.name];
+    if (!keys) return false;
+    return this.rows.some((x) => keys.every((k) => cmp(x[k], row[k]) === 0));
+  }
+
   async findMany(args: Row = {}) {
     let rows = sortRows(this.rows.filter((r) => matches(r, args.where)), args.orderBy);
     if (args.skip) rows = rows.slice(args.skip);
@@ -156,8 +166,7 @@ class FakeModel {
   }
   async create(args: Row) {
     const row = this.make(args.data);
-    const k = this.key(row);
-    if (KEYS[this.name] && this.rows.some((x) => matches(x, k))) throw new Prisma.PrismaClientKnownRequestError('Unique constraint', { code: 'P2002', clientVersion: 'fake' });
+    if (this.clashes(row)) throw new Prisma.PrismaClientKnownRequestError('Unique constraint', { code: 'P2002', clientVersion: 'fake' });
     this.rows.push(row);
     return { ...row };
   }
@@ -165,7 +174,7 @@ class FakeModel {
     let count = 0;
     for (const d of args.data as Row[]) {
       const row = this.make(d);
-      if (KEYS[this.name] && this.rows.some((x) => matches(x, this.key(row)))) {
+      if (this.clashes(row)) {
         if (args.skipDuplicates) continue;
         throw new Prisma.PrismaClientKnownRequestError('Unique constraint', { code: 'P2002', clientVersion: 'fake' });
       }

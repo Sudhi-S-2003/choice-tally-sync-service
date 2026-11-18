@@ -81,7 +81,7 @@ async function bootstrap() {
     const config = new DocumentBuilder()
       .setTitle('Choice ERP: Tally Sync Service')
       .setDescription('Queue, conversion and console for the Tally books; the Tally agent’s protocol')
-      .setVersion('0.0.1')
+      .setVersion(SERVICE_METADATA.version)
       .addBearerAuth()
       .addCookieAuth('access_token')
       .build();
@@ -90,7 +90,7 @@ async function bootstrap() {
   }
 
   await app.listen(port, '0.0.0.0');
-  logger.log(`🚀 tally-sync-service running on port ${port} [Fastify Engine]`);
+  logger.log(`tally-sync-service running on port ${port} [Fastify Engine]`);
 }
 
 bootstrap().catch((err: Error) => {

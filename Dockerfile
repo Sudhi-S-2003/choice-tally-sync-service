@@ -1,4 +1,4 @@
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 
 RUN apk add --no-cache openssl
 
@@ -14,7 +14,7 @@ COPY . .
 RUN npx prisma generate
 RUN npm run build
 
-FROM node:22-alpine AS runner
+FROM node:26-alpine AS runner
 
 RUN apk add --no-cache openssl
 
@@ -31,6 +31,8 @@ COPY --from=builder /app/scripts ./scripts
 
 # Not root. This service writes nothing to disk: jobs, XML and uploads live in PostgreSQL
 USER node
+ARG APP_VERSION=dev
+ENV APP_VERSION=${APP_VERSION}
 
 EXPOSE 4011
 

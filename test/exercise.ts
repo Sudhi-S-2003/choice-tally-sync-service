@@ -8,6 +8,11 @@
 // that a dry run calls nobody's apply (fake owner routes). Not ported here: Scenario 23, the golden checks,
 // and the browser findings about the demo's stand-in Tally screens (numbering and labels of the simulator, which the ERP
 // does not have).
+import * as assert from 'assert';
+import { spawnSync } from 'child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { createHash, generateKeyPairSync, randomUUID } from 'crypto';
 import * as jwt from 'jsonwebtoken';
 import { FakePrisma, FakeReaders, FakeRedis } from './fakes';
@@ -348,7 +353,7 @@ function addSale(w: World, opts: { at?: Date; qty?: number; price?: number; read
 }
 
 const conn = async (w: World, company = 'CTL') => (await w.prisma.tallyConnection.findFirst({ where: { companyId: company, status: 'ACTIVE' } })) as any;
-const scanNow = async (w: World, kind: 'SCAN' | 'SWEEP' = 'SCAN') => w.scan.round(await conn(w), kind, new Date());
+const scanNow = async (w: World, kind: 'SCAN' | 'SWEEP' = 'SCAN', company = 'CTL') => w.scan.round(await conn(w, company), kind, new Date());
 /** A download read to the end, as the socket would get it. */
 const xmlText = async (d: { chunks: AsyncGenerator<string> }) => {
   let out = '';
@@ -437,6 +442,8 @@ it('a counter receipt minted before its invoice waits, held, and is built when t
 
 it('masters go first, and a voucher waits for its new master', async () => {
   const w = await world();
+  // Made after the pairing's baseline: a new ledger (one made in the same millisecond was in the book when it was taken)
+  await new Promise((r) => setTimeout(r, 5));
   w.readers.add('v_tally_suppliers', { company_id: 'CTL', supplier_id: 'sup-new', code: 'S9', name: 'Queue Test Traders', tally_name: null, gstin: '29AAKFM7706Q1ZE', state_code: '29', address: 'X', payment_terms_days: 15, sister_company: null, at: new Date(), key: 'k9' });
   addSale(w, { receipt: false });
   await scanNow(w);
@@ -540,7 +547,10 @@ it('unknown ledger: once Tally’s names are known, Fix mapping takes only a nam
   await step(w);
   const j = await jobOf(w, refOf('SALES', a.id));
   expect(j.state === 'DLQ' && j.errorCode === 'UNKNOWN_LEDGER' && j.problem?.kind === 'RENAMED', 'UNKNOWN_LEDGER with a RENAMED problem');
-  await w.prisma.tallyMasterName.createMany({ data: [{ companyId: 'CTL', type: 'LEDGER', name: 'Hotel Sea Pearl (RENAMED)', uploadId: 'u', seenAt: new Date() }] });
+  // Tally's master list as read, like a real one: the voucher's own ledgers, and the party under the name it was renamed to.
+  // Pre-flight checks every name a job uses against a known list, so a list holding the party alone would hold back the rest
+  const system = ['GST SALES', 'CGST', 'SGST', 'IGST', 'ROUNDED OFF', 'Trade Discount', 'CARRIAGE OUTWARDS'];
+  await w.prisma.tallyMasterName.createMany({ data: [...system, 'Hotel Sea Pearl (RENAMED)'].map((name) => ({ companyId: 'CTL', type: 'LEDGER', name, uploadId: 'u', seenAt: new Date() })) });
   await throws(() => w.actions.fix('CTL', ADMIN as any, j.id, 'Some other name'), 'NOT_IN_TALLY', 'a name Tally does not hold');
   await throws(() => w.actions.fix('CTL', ADMIN as any, j.id, ' '), 'NAME_REQUIRED', 'an empty name');
   const res = await w.actions.fix('CTL', ADMIN as any, j.id, 'Hotel Sea Pearl (RENAMED)');
@@ -804,7 +814,8 @@ it('each company has its own queue and its own Tally names', async () => {
   expect(defaultMapping('FS').voucherTypes.salesInstitutional === 'Sales ( I ) Instituitions' && defaultMapping('FS').tallyCompany === 'FOOD SOLUTIONS', 'FS names, spelled as in Tally');
   const w = await world('FS');
   const sale = addSale(w, { company: 'FS', receipt: false });
-  await scanNow(w);
+  // The FS world's own connection: this world pairs FS only
+  await scanNow(w, 'SCAN', 'FS');
   const j = await jobOf(w, refOf('SALES', sale.id));
   expect(j?.voucherType === 'Sales (R) Retailers' && j.companyId === 'FS', 'FS retail voucher type');
   const xml = await xmlText(await w.read.xmlDownload('FS', { jobId: j.id }));
@@ -899,22 +910,26 @@ it('one line received at both godowns splits, its rows add up to the paisa; bill
 
 const sha = (xml: string) => createHash('sha256').update(xml, 'utf8').digest('hex');
 
-/** The agent collects every waiting read request, exports it from the fake Tally and uploads it; each is then parsed. */
+/**
+ * The agent collects every waiting read request, exports it from the fake Tally and uploads it; each is then parsed. Like the
+ * real agent, every part and every failure names the exportId the request was leased with (agent protocol section 10).
+ */
 async function serveReads(w: World, company = 'CTL', opts: { masters?: boolean; from?: string; tooLarge?: (r: any) => boolean } = {}) {
   for (let round = 0; round < 10; round++) {
     const { requests } = (await w.agent.readRequests(AGENT, company, 20)) as { requests: any[] };
     if (!requests.length) return;
     for (const r of requests) {
+      const run = { requestId: r.requestId, exportId: r.exportId, part: 1, parts: 1 };
       if (r.kind === 'EXPORT_MASTERS' && !opts.masters) {
-        await w.agent.upload(AGENT, company, { requestId: r.requestId, part: 1, parts: 1, error: 'not in this case' } as any);
+        await w.agent.upload(AGENT, company, { ...run, error: 'not in this case' } as any);
         continue;
       }
       if (opts.tooLarge?.(r)) {
-        await w.agent.upload(AGENT, company, { requestId: r.requestId, part: 1, parts: 1, error: 'EXPORT_TOO_LARGE: over 5 MB' } as any);
+        await w.agent.upload(AGENT, company, { ...run, error: 'EXPORT_TOO_LARGE: over 5 MB' } as any);
         continue;
       }
       const xml = w.tally.exportFor(r.kind, r.params, opts.from);
-      await w.agent.upload(AGENT, company, { requestId: r.requestId, part: 1, parts: 1, sha256: sha(xml), xml } as any);
+      await w.agent.upload(AGENT, company, { ...run, sha256: sha(xml), xml } as any);
       await w.reads.process(r.requestId);
     }
   }
@@ -1171,13 +1186,18 @@ it('nightly: runs at 02:30 once across pods, waits for every export, and keeps t
   const second = await w.nightly.startScheduled(c);
   expect(first?.requests === 1 && second === null, 'one scheduled run a day: the 31 days in one range');
   await throws(() => w.nightly.start('CTL', ADMIN as any), 'NIGHTLY_RUNNING', 'a second run while one waits');
+  // The window is one export, one range (business logic 12, step 1). It arrives in two parts, split on voucher boundaries as
+  // the agent splits a large export, and the run waits for every part
   const { requests } = (await w.agent.readRequests(AGENT, 'CTL', 1)) as { requests: any[] };
-  const xml = w.tally.exportFor(requests[0].kind, requests[0].params);
-  await w.agent.upload(AGENT, 'CTL', { requestId: requests[0].requestId, part: 1, parts: 1, sha256: sha(xml), xml } as any);
-  await w.reads.process(requests[0].requestId);
-  expect((await w.prisma.tallyNightlyRun.findUnique({ where: { id: first!.runId } }) as any).state === 'WAITING_FOR_TALLY', 'still waiting for the other exports');
-  await serveReads(w);
-  expect((await w.prisma.tallyNightlyRun.findUnique({ where: { id: first!.runId } }) as any).state === 'DONE', 'done when the last one is in');
+  const r = requests[0];
+  const dayAfter = (d: string) => new Date(Date.parse(`${d}T00:00:00Z`) + DAY).toISOString().slice(0, 10);
+  const parts = [w.tally.exportFor(r.kind, { from: r.params.from, to: r.params.from }), w.tally.exportFor(r.kind, { from: dayAfter(r.params.from), to: r.params.to })];
+  await w.agent.upload(AGENT, 'CTL', { requestId: r.requestId, exportId: r.exportId, part: 1, parts: 2, sha256: sha(parts[0]), xml: parts[0] } as any);
+  await w.reads.process(r.requestId);
+  expect((await w.prisma.tallyNightlyRun.findUnique({ where: { id: first!.runId } }) as any).state === 'WAITING_FOR_TALLY', 'still waiting for the rest of the export');
+  await w.agent.upload(AGENT, 'CTL', { requestId: r.requestId, exportId: r.exportId, part: 2, parts: 2, sha256: sha(parts[1]), xml: parts[1] } as any);
+  await w.reads.process(r.requestId);
+  expect((await w.prisma.tallyNightlyRun.findUnique({ where: { id: first!.runId } }) as any).state === 'DONE', 'done when the last part is in');
   for (let i = 0; i < 31; i++) await w.prisma.tallyNightlyRun.create({ data: { companyId: 'CTL', mode: 'SIMULATED', state: 'DONE', by: 'usr-arun', at: new Date(Date.now() - (i + 2) * DAY), windowFrom: new Date(), compared: {}, vouchers: [], parties: [], items: [] } });
   await nightlyRun(w);
   expect((await w.prisma.tallyNightlyRun.count({ where: { companyId: 'CTL' } })) === 30, 'only the latest 30 are kept');
@@ -1188,7 +1208,7 @@ it('nightly: an export the agent could not make is asked for again, and a run le
   await serveReads(w); // the master list asked for at pairing, out of the way
   const started = await w.nightly.start('CTL', ADMIN as any);
   const { requests } = (await w.agent.readRequests(AGENT, 'CTL', 1)) as { requests: any[] };
-  await w.agent.upload(AGENT, 'CTL', { requestId: requests[0].requestId, part: 1, parts: 1, error: 'TALLY_DOWN' } as any);
+  await w.agent.upload(AGENT, 'CTL', { requestId: requests[0].requestId, exportId: requests[0].exportId, part: 1, parts: 1, error: 'TALLY_DOWN' } as any);
   expect((await w.prisma.tallyReadRequest.findUnique({ where: { id: requests[0].requestId } }) as any).state === 'PENDING', 'back to the agent');
   await w.nightly.expire(new Date(Date.now() + 3 * HOUR));
   const run = await w.prisma.tallyNightlyRun.findUnique({ where: { id: started.runId } }) as any;
@@ -1948,6 +1968,8 @@ function watchLock(w: World) {
 it('the scan reads every owner view with no lock held, and locks only the pages that create something', async () => {
   const w = await world();
   addSale(w, { receipt: false });
+  // Made after the pairing's baseline: a new ledger (one made in the same millisecond was in the book when it was taken)
+  await new Promise((r) => setTimeout(r, 5));
   w.readers.add('v_tally_suppliers', { company_id: 'CTL', supplier_id: 'sup-lock', code: 'S8', name: 'Lock Test Traders', tally_name: null, gstin: '32AAKFM7706Q1ZE', state_code: '32', address: 'X', payment_terms_days: 15, sister_company: null, at: new Date(), key: 'k8' });
   const seen = watchLock(w);
   expect((await scanNow(w)) === true, 'the round ran');
@@ -2520,9 +2542,128 @@ it('the XML download never waits for ever on a client that stopped reading', asy
   expect((await waiting) === true && !slow.destroyed, 'a drain in time: the next batch follows');
   expect((await writeChunk(socket(), '<VOUCHER/>', () => true, 20)) === false, 'a client already gone: nothing written');
 });
+
+// Every GST rate the business uses (the owner, 18 Nov 2026): the stock item Tally gets carries half the rate as CGST and
+// SGST and the whole as IGST, and 0% is Nil Rated
+it('every GST rate, 0, 5, 12, 18, 28 and 40%: the Tally stock item carries CGST, SGST and IGST at that rate', async () => {
+  const b = book('CTL');
+  const it1 = b.items.get('item-1')!;
+  const halves: Record<number, string> = { 0: '0', 5: '2.50', 12: '6', 18: '9', 28: '14', 40: '20' };
+  for (const rate of [0, 5, 12, 18, 28, 40]) {
+    const xml = V.itemMaster(b, { ...it1, gst_rate: rate } as any).xml;
+    const rateOf = (head: string) => new RegExp(`<GSTRATEDUTYHEAD>${head}</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE><GSTRATE>([^<]*)</GSTRATE>`).exec(xml)?.[1];
+    expect(rateOf('CGST') === halves[rate] && rateOf('SGST/UTGST') === halves[rate], `${rate}%: CGST and SGST ${halves[rate]} (got ${rateOf('CGST')}, ${rateOf('SGST/UTGST')})`);
+    expect(rateOf('IGST') === String(rate), `${rate}%: IGST ${rate} (got ${rateOf('IGST')})`);
+    expect(xml.includes(`<TAXABILITY>${rate ? 'Taxable' : 'Nil Rated'}</TAXABILITY>`), `${rate}%: taxability`);
+  }
+});
 // ---------------------------------------------------------------------------
 
+  it('issue 3: the reader password script changes nothing when the role already signs in, and never prints the password', async () => {
+    // pg and dotenv replaced in the child process: the reader signs in only with the expected password, as the server would.
+    // STUB_ASKS=0 is a server that trusts the address (the local postgres image and localhost): no password is asked
+    const stubDir = mkdtempSync(join(tmpdir(), 'reader-password-'));
+    const stub = join(stubDir, 'pg-stub.js');
+    writeFileSync(
+      stub,
+      `const Module = require('module');
+const { EventEmitter } = require('events');
+const load = Module._load;
+class Client {
+  constructor(config) {
+    const u = new URL(config.connectionString);
+    this.user = decodeURIComponent(u.username);
+    this.password = decodeURIComponent(u.password);
+    this.queryUser = u.searchParams.get('user');
+    this.connection = new EventEmitter();
+  }
+  async connect() {
+    if (this.user.endsWith('_reader')) {
+      if (process.env.STUB_ASKS !== '0') this.connection.emit('authenticationSASL', { mechanisms: ['SCRAM-SHA-256'] });
+      if (process.env.STUB_SIGNS_IN !== '1') throw Object.assign(new Error('password authentication failed'), { code: '28P01' });
+      if (this.password !== process.env.STUB_EXPECT || this.queryUser) throw Object.assign(new Error('mismatch'), { code: 'STUB_MISMATCH' });
+    }
+    process.stderr.write('STUB connect ' + (this.user || '(none)') + '\\n');
+  }
+  async query(sql) {
+    process.stderr.write('STUB query ' + sql.split(' ').slice(0, 2).join(' ') + '\\n');
+    return { rows: [] };
+  }
+  on() { return this; }
+  async end() {}
+  escapeIdentifier(s) { return '"' + s + '"'; }
+  escapeLiteral(s) { return "'" + s.replace(/'/g, "''") + "'"; }
+}
+Module._load = function (request, ...rest) {
+  if (request === 'pg') return { Client };
+  if (request === 'dotenv') return { config: () => ({}) };
+  return load.call(this, request, ...rest);
+};
+`,
+    );
+    const password = 'Reader%41:pass@/#-2026-xyz';
+    const run = (env: Record<string, string>, args: string[] = []) => {
+      const out = spawnSync(process.execPath, ['-r', stub, join(process.cwd(), 'scripts', 'set-reader-password.js'), ...args], {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH ?? '', TALLY_DATABASE_URL: 'postgresql://owner:owner-pw@db.internal:5432/choice_tally_db?schema=public&user=owner', READER_ROLE_PASSWORD: password, STUB_EXPECT: password, ...env },
+      });
+      return { status: out.status, stdout: out.stdout, stderr: out.stderr, all: out.stdout + out.stderr };
+    };
+    // The stub goes when the check ends, passed or not
+    const cleanUp = () => rmSync(stubDir, { recursive: true, force: true });
+    process.once('exit', cleanUp);
+
+    const same = run({ STUB_SIGNS_IN: '1' });
+    assert.strictEqual(same.status, 0, same.all);
+    assert.strictEqual(same.stdout.trim(), 'choice_tally_reader already signs in with this password: nothing to change.');
+    assert.match(same.stderr, /STUB connect choice_tally_reader\nSTUB query SELECT 1\n/);
+    assert.doesNotMatch(same.all, /ALTER ROLE|STUB connect owner/, 'no owner connection, no ALTER');
+
+    const changed = run({ STUB_SIGNS_IN: '0' });
+    assert.strictEqual(changed.status, 0, changed.all);
+    assert.deepStrictEqual(changed.stdout.trim().split(/\r?\n/), [
+      'Could not confirm that choice_tally_reader signs in with this password (28P01): setting it.',
+      'Password set for choice_tally_reader.',
+    ]);
+    assert.match(changed.stderr, /STUB connect owner\nSTUB query ALTER ROLE\n/);
+
+    // Let in without being asked for a password (trust): that proves nothing, so the password is set as before
+    const trusted = run({ STUB_SIGNS_IN: '1', STUB_ASKS: '0' });
+    assert.strictEqual(trusted.status, 0, trusted.all);
+    assert.deepStrictEqual(trusted.stdout.trim().split(/\r?\n/), [
+      'Could not confirm that choice_tally_reader signs in with this password (NO_PASSWORD_ASKED): setting it.',
+      'Password set for choice_tally_reader.',
+    ]);
+    assert.doesNotMatch(trusted.stderr, /STUB query SELECT 1/, 'nothing is run on a sign-in that proved nothing');
+    assert.match(trusted.stderr, /STUB connect owner\nSTUB query ALTER ROLE\n/);
+    for (const r of [same, changed, trusted]) {
+      assert.ok(!r.all.includes(password) && !r.all.includes(encodeURIComponent(password)), 'the password is never printed');
+    }
+
+    // No host in the owner URL (a socket in the query): never tries as someone else, sets the password as before
+    const socket = run({ STUB_SIGNS_IN: '1', TALLY_DATABASE_URL: 'postgresql:///choice_tally_db?host=/var/run/postgresql' });
+    assert.match(socket.stdout, /\(NO_HOST\): setting it\.\nPassword set for choice_tally_reader\./);
+
+    // --local still works on this machine's database with the sample password, and is still refused anywhere else
+    const local = run({ STUB_SIGNS_IN: '1', READER_ROLE_PASSWORD: '', STUB_EXPECT: 'change-me-tally-reader', TALLY_DATABASE_URL: 'postgresql://owner:pw@localhost:5432/choice_tally_db' }, ['--local']);
+    assert.strictEqual(local.stdout.trim(), 'choice_tally_reader already signs in with this password: nothing to change.', local.all);
+    const remote = run({ READER_ROLE_PASSWORD: '' }, ['--local']);
+    assert.strictEqual(remote.status, 1);
+    assert.match(remote.stderr, /Refusing --local on db\.internal/);
+    const weak = run({ READER_ROLE_PASSWORD: 'short' });
+    assert.strictEqual(weak.status, 1);
+    assert.match(weak.stderr, /READER_ROLE_PASSWORD must be set/);
+    process.removeListener('exit', cleanUp);
+    cleanUp();
+  expect(true, 'the reader password script ran its cases');
+  });
+
 (async () => {
+  // The streaming code's drain timers are unref'd (a stuck client must not hold the server open). A case that waits on one
+  // has nothing else holding the event loop, and Node would exit quietly, with code 0, before the timer fires: every later
+  // case unrun and no summary. This handle holds the loop until the summary is written
+  const keepAlive = setInterval(() => undefined, 1_000);
   for (const [name, fn] of cases) {
     const before = failures.length;
     try {
@@ -2532,6 +2673,7 @@ it('the XML download never waits for ever on a client that stopped reading', asy
     }
     console.log(`${failures.length === before ? 'PASS' : 'FAIL'}  ${name}`);
   }
+  clearInterval(keepAlive);
   console.log(`\n${passed} checks passed, ${failures.length} failed`);
   for (const f of failures) console.log(`  FAIL ${f}`);
   process.exit(failures.length ? 1 : 0);

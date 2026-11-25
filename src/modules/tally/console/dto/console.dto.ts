@@ -1,6 +1,6 @@
 import { Transform } from 'class-transformer';
-import { IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
-import { CsvIn, NO_CONTROL_CHARS, SAFE_ID } from '../../../../common/dto/list-query';
+import { IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength, ValidateIf } from 'class-validator';
+import { BusinessDate, CsvIn, NO_CONTROL_CHARS, SAFE_ID, SearchText } from '../../../../common/dto/list-query';
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 
@@ -18,15 +18,14 @@ export class SearchQueryDto {
   @MaxLength(100)
   @Matches(NO_CONTROL_CHARS, { message: 'q contains invalid characters' })
   q?: string;
-}
 
-const JOB_KINDS = ['LEDGER_CUSTOMER', 'LEDGER_SUPPLIER', 'STOCK_ITEM', 'WM_ITEM', 'SALES', 'RECEIPT', 'PURCHASE', 'SUPPLIER_PAYMENT', 'CREDIT_NOTE', 'CN_REFUND', 'STOCK_TRANSFER', 'STOCK_DOC', 'PETTY_CASH', 'CASH_TO_MD', 'CONTRA'] as const;
-const JOB_STATES = ['QUEUED', 'HELD', 'SENDING', 'SYNCED', 'VERIFIED', 'FAILED', 'DLQ', 'DRIFT', 'SUPERSEDED', 'RESOLVED'] as const;
-const DIFFERENCE_STATES = ['OPEN', 'BRINGING_IN', 'RESENT', 'ACCEPTED', 'BROUGHT_IN', 'RESOLVED'] as const;
-const DIFFERENCE_KINDS = ['EDITED', 'DIRECT', 'DELETED'] as const;
+  /** Document dates, both included: the jobs are then newest document first */
+  @BusinessDate()
+  from?: string;
 
-/** Keyset lists (AGENT.md §3.3): `cursor` from the previous page's nextCursor, `limit` 1 to 100 (default 25). No page numbers. */
-class CursorListDto {
+  @BusinessDate()
+  to?: string;
+
   @IsOptional()
   @IsString()
   @MaxLength(512)
@@ -41,7 +40,40 @@ class CursorListDto {
   limit?: number;
 }
 
-export class JobsListQueryDto extends CursorListDto {
+const JOB_KINDS = ['LEDGER_CUSTOMER', 'LEDGER_SUPPLIER', 'STOCK_ITEM', 'WM_ITEM', 'SALES', 'RECEIPT', 'PURCHASE', 'SUPPLIER_PAYMENT', 'CREDIT_NOTE', 'CN_REFUND', 'STOCK_TRANSFER', 'STOCK_DOC', 'PETTY_CASH', 'CASH_TO_MD', 'CONTRA'] as const;
+const JOB_STATES = ['QUEUED', 'HELD', 'SENDING', 'SYNCED', 'VERIFIED', 'FAILED', 'DLQ', 'DRIFT', 'SUPERSEDED', 'RESOLVED', 'WITHDRAWN'] as const;
+const DIFFERENCE_STATES = ['OPEN', 'BRINGING_IN', 'RESENT', 'ACCEPTED', 'BROUGHT_IN', 'RESOLVED'] as const;
+const DIFFERENCE_KINDS = ['EDITED', 'DIRECT', 'DELETED', 'SAME_REFERENCE', 'IDENTITY_MISMATCH'] as const;
+const FOUND_BY = ['READ', 'NIGHTLY', 'READ_BACK', 'LOOKUP', 'RECHECK', 'RESTORE'] as const;
+const NAME_FIX_KINDS = ['CUSTOMER', 'SUPPLIER', 'ITEM', 'WM_ITEM', 'BANK', 'HEAD', 'LEDGER_SETTING', 'LEDGER_NAME', 'ITEM_NAME'] as const;
+
+/** Keyset lists (AGENT.md §3.3): `cursor` from the previous page's nextCursor, `limit` 1 to 100 (default 25). No page numbers. */
+export class CursorListDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  @Matches(/^[A-Za-z0-9_-]+$/, { message: 'cursor is not valid' })
+  cursor?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value))
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number;
+}
+
+/** The lists with dates: business days, both included (GET /tally/nightly: of the run, at). */
+export class DatedListDto extends CursorListDto {
+  @BusinessDate()
+  from?: string;
+
+  @BusinessDate()
+  to?: string;
+}
+
+/** from and to are document dates: the jobs are then newest document first. */
+export class JobsListQueryDto extends DatedListDto {
   @CsvIn(JOB_STATES)
   state?: string[];
 
@@ -51,14 +83,53 @@ export class JobsListQueryDto extends CursorListDto {
 
   @CsvIn(JOB_KINDS)
   kind?: string[];
+
+  /** One of the console's own lists, in its order, where the console's first page ends: state, lane and kind are then not used. */
+  @IsOptional()
+  @IsIn(['needs-person', 'queue', 'recent', 'not-checked'])
+  view?: 'needs-person' | 'queue' | 'recent' | 'not-checked';
 }
 
-export class DifferencesListQueryDto extends CursorListDto {
+export class NameFixesListQueryDto extends CursorListDto {
+  @CsvIn(NAME_FIX_KINDS)
+  kind?: string[];
+
+  /** true: only the ones this service noted when it made a master; false: only a person's. */
+  @IsOptional()
+  @Transform(({ value }) => (value === 'true' ? true : value === 'false' ? false : value))
+  @IsBoolean()
+  automatic?: boolean;
+
+  @SearchText()
+  search?: string;
+}
+
+export class NameFixDto {
+  @trimmed()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(200)
+  @Matches(NO_CONTROL_CHARS, { message: 'tallyName contains invalid characters' })
+  tallyName!: string;
+}
+
+/** from and to: when it was found (foundAt). */
+export class DifferencesListQueryDto extends DatedListDto {
   @CsvIn(DIFFERENCE_STATES)
   state?: string[];
 
   @CsvIn(DIFFERENCE_KINDS)
   kind?: string[];
+
+  /** RESTORE: sent and not in Tally now, after a backup was restored there. */
+  @IsOptional()
+  @IsIn(FOUND_BY)
+  foundBy?: string;
+
+  /** STATUTORY: an IRN or an e-way bill number that differs. */
+  @IsOptional()
+  @IsIn(['STATUTORY'])
+  cause?: string;
 }
 
 export class XmlQueryDto {
@@ -102,6 +173,21 @@ export class NoteDto {
   note?: string;
 }
 
+/** The version of Tally's entry the person was shown (GET /tally/differences `version`): one changed since is refused, 409 DIFFERENCE_CHANGED. */
+export class SeenDto {
+  @IsOptional()
+  @IsString()
+  @Matches(/^[0-9a-f]{16}$/, { message: 'seen must be the version the difference was shown with' })
+  seen?: string;
+}
+
+export class SettleDto extends NoteDto {
+  @IsOptional()
+  @IsString()
+  @Matches(/^[0-9a-f]{16}$/, { message: 'seen must be the version the difference was shown with' })
+  seen?: string;
+}
+
 export class SyncStartDto {
   @IsOptional()
   @IsString()
@@ -126,13 +212,18 @@ export class MappingEditDto {
   @IsOptional() @IsString() @MaxLength(100) godown?: string;
   @IsOptional() @IsString() @MaxLength(20) wmPrefix?: string;
   @IsOptional() @IsString() @MaxLength(100) wmStockGroup?: string;
-  @IsOptional() @IsObject() priceUdf?: { tag?: string; index?: number; lulu?: string };
+  @IsOptional() @IsObject() priceUdf?: { tag?: string; index?: number };
   @IsOptional() @IsString() @MaxLength(100) debtorsGroup?: string;
   @IsOptional() @IsString() @MaxLength(100) creditorsGroup?: string;
   /** A person's units: { name as Tally holds it, decimals, erp: the ERP unit when the names differ }. Replaces their earlier ones; units read from Tally stay */
   @IsOptional() units?: { name: string; decimals: number; erp?: string | null }[];
   @IsOptional() backupWindows?: { from: string; to: string }[];
   @IsOptional() @IsBoolean() sendSalesCancel?: boolean;
+  /** What a voucher type does whose number series can renumber or repeat (P4 4.8) */
+  @IsOptional() @IsIn(['OFF', 'WARN', 'HOLD']) typeCheck?: 'OFF' | 'WARN' | 'HOLD';
+  /** The company in Tally vouchers post to: moves where they go, so the name is repeated in confirmTallyCompany */
+  @IsOptional() @IsString() @MaxLength(200) @Matches(NO_CONTROL_CHARS, { message: 'tallyCompany contains invalid characters' }) tallyCompany?: string;
+  @IsOptional() @IsString() @MaxLength(200) confirmTallyCompany?: string;
 }
 
 export class SeriesExpectedDto {

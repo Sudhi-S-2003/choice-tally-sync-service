@@ -1,4 +1,6 @@
 import { Injectable } from '@nestjs/common';
+import { creditNotePrefix } from '../domain/mapping';
+import { businessDateOf } from '../../../common/utils/date.util';
 import { ContractReadersService, Owner } from '../../../infrastructure/readers/contract-readers.service';
 import type {
   AnyDoc, BankRow, Book, ContraRow, CreditNoteAllocationRow, CreditNoteDocumentRow, CreditNoteLineRow, CreditNoteRow, CustomerRow, EwayBillRow, GodownRow,
@@ -72,6 +74,8 @@ export const masterIdOf = (v: unknown): bigint | null => {
 /** A page of a view: at most this many rows per statement. */
 export const PAGE = 500;
 const ID_CHUNK = 500;
+/** This company's own credit notes, by the prefix customer-receivables mints them with: the view's series_no reads the digits of any number. */
+const ownCreditNotes = (companyId: string) => `${creditNotePrefix(companyId).toUpperCase()}-%`;
 
 /** The base parts of a company's book, read once per scan. */
 export interface BookBase {
@@ -79,6 +83,7 @@ export interface BookBase {
   godowns: Map<string, GodownRow>;
   banks: Map<string, BankRow>;
   heads: Map<string, HeadRow>;
+  priceLevels: Map<string, string | null>;
 }
 
 const chunks = <T>(xs: T[], n = ID_CHUNK): T[][] => {
@@ -119,7 +124,7 @@ export class OwnerReaderService {
   headerPage(kind: TallyJobKind, companyId: string, from: Date, after: { at: Date; id: string } | null): Promise<any[]> {
     const s = sourceOf(kind);
     const at = (after?.at ?? from).toISOString();
-    return this.readers.query(s.owner, `SELECT * FROM ${s.view} WHERE company_id = $1 AND at >= $2::timestamp AND (at, ${s.idCol}) > ($3::timestamp, $4::text) ORDER BY at, ${s.idCol} LIMIT ${PAGE}`, [companyId, from.toISOString(), at, after?.id ?? '']);
+    return this.readers.query(s.owner, `SELECT * FROM ${s.view} WHERE company_id = $1 AND at >= $2::timestamptz AND (at, ${s.idCol}) > ($3::timestamptz, $4::text) ORDER BY at, ${s.idCol} LIMIT ${PAGE}`, [companyId, from.toISOString(), at, after?.id ?? '']);
   }
 
   headersByIds(kind: TallyJobKind, companyId: string, ids: string[]): Promise<any[]> {
@@ -127,10 +132,14 @@ export class OwnerReaderService {
     return this.byIds(s.owner, `SELECT * FROM ${s.view} WHERE company_id = $1 AND ${s.idCol} = ANY($2::text[])`, companyId, ids);
   }
 
-  /** Every master of a kind, keyset by id on the owner's (company, id) index: each scan round, the baseline at pairing. */
+  /**
+   * Every master of a kind, keyset on the owner's whole (company, id) key: each scan round, the baseline at pairing, the night
+   * report. Ordered and bounded by both columns, so no other index of the owner can be walked instead (background-jobs.md 1a;
+   * measured by customer-receivables, 24 Nov 2026). Every owner has the index: suppliers ("companyId", id) since 24 Nov.
+   */
   mastersPage(kind: 'LEDGER_CUSTOMER' | 'LEDGER_SUPPLIER' | 'STOCK_ITEM', companyId: string, afterId: string): Promise<any[]> {
     const s = sourceOf(kind);
-    return this.readers.query(s.owner, `SELECT * FROM ${s.view} WHERE company_id = $1 AND ${s.idCol} > $2 ORDER BY ${s.idCol} LIMIT ${PAGE}`, [companyId, afterId]);
+    return this.readers.query(s.owner, `SELECT * FROM ${s.view} WHERE (company_id, ${s.idCol}) > ($1, $2) AND company_id <= $1 ORDER BY company_id, ${s.idCol} LIMIT ${PAGE}`, [companyId, afterId]);
   }
 
   /** The SALES key lives in compliance (contracts 2.1): e-Way Bill number, vehicle and IRN. No row yet: '||'. */
@@ -165,14 +174,16 @@ export class OwnerReaderService {
     }
   }
 
-  /** The company's settings, godowns, banks and expense heads. Small, read whole once per run. */
+  /** The company's settings, godowns, banks, expense heads and price levels (at most 45). Small, read whole once per run. */
   async loadBase(companyId: string): Promise<BookBase> {
-    const [settings, ledgers, godowns, banks, heads] = await Promise.all([
+    const [settings, ledgers, godowns, banks, heads, levels] = await Promise.all([
       this.readers.query<{ office_cash_ledger: string | null; md_cash_ledger: string | null; company_state_code: string | null }>('compliance', 'SELECT office_cash_ledger, md_cash_ledger, company_state_code FROM v_system_settings WHERE company_id = $1 LIMIT 1', [companyId]),
       this.readers.query<{ discount_ledger: string | null; freight_ledger: string | null }>('order', 'SELECT discount_ledger, freight_ledger FROM v_tally_sales_ledgers WHERE company_id = $1 LIMIT 1', [companyId]),
       this.readers.query<GodownRow>('inventory', `SELECT * FROM v_tally_godowns WHERE company_id = $1 LIMIT ${PAGE}`, [companyId]),
       this.readers.query<BankRow>('customer', `SELECT * FROM v_tally_banks WHERE company_id = $1 LIMIT ${PAGE}`, [companyId]),
       this.readers.query<HeadRow>('customer', `SELECT * FROM v_tally_expense_heads WHERE company_id = $1 LIMIT ${PAGE}`, [companyId]),
+      // Retired levels too: an old bill is still at one
+      this.readers.query<{ code: string; tally_udf: string | null }>('inventory', `SELECT code, tally_udf FROM v_price_levels WHERE company_id = $1 ORDER BY sort_order, code LIMIT ${PAGE}`, [companyId]),
     ]);
     return {
       settings: {
@@ -185,6 +196,7 @@ export class OwnerReaderService {
       godowns: new Map(godowns.map((g) => [g.godown_id, g])),
       banks: new Map(banks.map((b) => [b.bank_id, b])),
       heads: new Map(heads.map((h) => [h.head_id, h])),
+      priceLevels: new Map(levels.map((l) => [l.code, l.tally_udf])),
     };
   }
 
@@ -391,7 +403,7 @@ export class OwnerReaderService {
   /** How many ready documents of a kind fall in [from, to): what moving the sync start back will queue. */
   async countBetween(kind: TallyJobKind, companyId: string, from: Date, to: Date): Promise<number> {
     const s = sourceOf(kind);
-    const rows = await this.readers.query<{ n: number }>(s.owner, `SELECT COUNT(*)::int AS n FROM ${s.view} WHERE company_id = $1 AND at >= $2::timestamp AND at < $3::timestamp AND ready`, [companyId, from.toISOString(), to.toISOString()]);
+    const rows = await this.readers.query<{ n: number }>(s.owner, `SELECT COUNT(*)::int AS n FROM ${s.view} WHERE company_id = $1 AND at >= $2::timestamptz AND at < $3::timestamptz AND ready`, [companyId, from.toISOString(), to.toISOString()]);
     return rows[0]?.n ?? 0;
   }
 
@@ -404,101 +416,83 @@ export class OwnerReaderService {
 
   /** A parent's header, to tell a parent from before the sync start (never queued, already in Tally) from one not ready yet. */
   async parentHeader(companyId: string, kind: TallyJobKind, docId: string): Promise<{ at: Date | null; ready: boolean } | null> {
-    if (!['SALES', 'PURCHASE', 'CREDIT_NOTE'].includes(kind)) return null;
-    const rows = await this.headersByIds(kind, companyId, [docId]);
-    const r = rows[0];
-    return r ? { at: r.at ?? null, ready: r.ready !== false } : null;
+    return (await this.parentHeaders(companyId, kind, [docId])).get(docId) ?? null;
+  }
+
+  /** The same for several, by document id. */
+  async parentHeaders(companyId: string, kind: TallyJobKind, docIds: string[]): Promise<Map<string, { at: Date | null; ready: boolean }>> {
+    if (!['SALES', 'PURCHASE', 'CREDIT_NOTE'].includes(kind)) return new Map();
+    const rows = await this.headersByIds(kind, companyId, docIds);
+    return new Map(rows.map((r) => [String(r[sourceOf(kind).idCol]), { at: r.at ?? null, ready: r.ready !== false }]));
   }
 
   // ---------------------------------------------------------------------------
-  // The nightly check's app side (contracts section 6), read whole per company, page by page
+  // The nightly check's app side (contracts section 6): page by page, and only what the check asks for is kept
   // ---------------------------------------------------------------------------
 
-  /** Every customer or supplier ledger of the company. */
-  async allMasters(kind: 'LEDGER_CUSTOMER' | 'LEDGER_SUPPLIER', companyId: string): Promise<any[]> {
-    const idCol = sourceOf(kind).idCol;
-    const out: any[] = [];
+  /** The balances in the app of some customers (v_tally_customer_balances), read page by page and kept only for those asked. */
+  async customerBalancesOf(companyId: string, wanted: ReadonlyMap<string, unknown>): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
     let after = '';
     for (;;) {
-      const rows = await this.mastersPage(kind, companyId, after);
-      out.push(...rows);
-      if (rows.length < PAGE) return out;
-      after = rows[rows.length - 1][idCol];
+      const rows = await this.readers.query<CustomerBalanceRow>('customer', `SELECT * FROM v_tally_customer_balances WHERE (company_id, customer_id) > ($1, $2) AND company_id <= $1 ORDER BY company_id, customer_id LIMIT ${PAGE}`, [companyId, after]);
+      for (const r of rows) if (wanted.has(r.customer_id)) out.set(r.customer_id, Number(r.current_outstanding));
+      if (rows.length < PAGE || out.size === wanted.size) return out;
+      after = rows[rows.length - 1].customer_id;
     }
   }
 
-  /** Every stock item of the company's book. */
-  async allItems(companyId: string): Promise<ItemRow[]> {
-    const out: ItemRow[] = [];
-    let after = '';
-    for (;;) {
-      const rows = await this.readers.query<ItemRow>('inventory', `SELECT * FROM v_tally_items WHERE company_id = $1 AND item_id > $2 ORDER BY item_id LIMIT ${PAGE}`, [companyId, after]);
-      out.push(...rows);
-      if (rows.length < PAGE) return out;
-      after = rows[rows.length - 1].item_id;
-    }
+  /** The pending totals in the app of some suppliers (v_tally_supplier_balances). */
+  async supplierBalancesOf(companyId: string, wanted: ReadonlyMap<string, unknown>): Promise<Map<string, number>> {
+    const rows = await this.byIds<SupplierBalanceRow>('procurement', 'SELECT * FROM v_tally_supplier_balances WHERE company_id = $1 AND supplier_id = ANY($2::text[])', companyId, [...wanted.keys()]);
+    return new Map(rows.map((r) => [r.supplier_id, Number(r.pending)]));
   }
 
-  /** Each customer's balance in the app (v_tally_customer_balances). */
-  async customerBalances(companyId: string): Promise<CustomerBalanceRow[]> {
-    return this.pagedById<CustomerBalanceRow>('customer', 'v_tally_customer_balances', 'customer_id', companyId);
-  }
-
-  /** Each supplier's pending total in the app (v_tally_supplier_balances). */
-  async supplierBalances(companyId: string): Promise<SupplierBalanceRow[]> {
-    return this.pagedById<SupplierBalanceRow>('procurement', 'v_tally_supplier_balances', 'supplier_id', companyId);
-  }
-
-  /** The app's physical quantity per item and godown now (v_tally_item_quantities). */
-  async itemQuantities(companyId: string): Promise<ItemQuantityRow[]> {
-    const out: ItemQuantityRow[] = [];
-    let after = '';
-    for (;;) {
-      const rows = await this.readers.query<ItemQuantityRow & { k: string }>(
-        'inventory',
-        `SELECT *, item_id || '|' || godown_id AS k FROM v_tally_item_quantities WHERE company_id = $1 AND item_id || '|' || godown_id > $2 ORDER BY k LIMIT ${PAGE}`,
-        [companyId, after],
-      );
-      out.push(...rows);
-      if (rows.length < PAGE) return out;
-      after = rows[rows.length - 1].k;
-    }
-  }
-
-  private async pagedById<T>(owner: Owner, view: string, idCol: string, companyId: string): Promise<T[]> {
-    const out: T[] = [];
-    let after = '';
-    for (;;) {
-      const rows = await this.readers.query<T & Record<string, string>>(owner, `SELECT * FROM ${view} WHERE company_id = $1 AND ${idCol} > $2 ORDER BY ${idCol} LIMIT ${PAGE}`, [companyId, after]);
-      out.push(...rows);
-      if (rows.length < PAGE) return out;
-      after = rows[rows.length - 1][idCol];
-    }
+  /** The app's physical quantity per godown of some items (v_tally_item_quantities). */
+  itemQuantitiesOf(companyId: string, itemIds: string[]): Promise<ItemQuantityRow[]> {
+    return this.byIds<ItemQuantityRow>('inventory', 'SELECT * FROM v_tally_item_quantities WHERE company_id = $1 AND item_id = ANY($2::text[])', companyId, itemIds);
   }
 
   // ---------------------------------------------------------------------------
   // Series: issued numbers per series and financial year (business logic section 4)
   // ---------------------------------------------------------------------------
 
-  /** The lowest number issued in a series and year since the sync start. */
+  /**
+   * The lowest number issued in a series and year since the sync start: the instant the scan queues from, so a number issued
+   * earlier on the day of the pairing, which is never queued, is not waited for. An invoice document's `invoice_date` (the business
+   * date of `invoiced_at`) only bounds the rows read, by its index: a DATE against the sync start's business date in the business
+   * zone, as a date against an instant would count from UTC midnight, 05:30 IST.
+   */
   async lowestIssued(companyId: string, seriesKey: string, fy: string, since: Date): Promise<number | null> {
     const rows =
       seriesKey === 'CN'
-        ? await this.readers.query<{ n: number | null }>('customer', 'SELECT MIN(series_no) AS n FROM v_tally_credit_notes WHERE company_id = $1 AND fy = $2 AND at >= $3::timestamp AND doc_no IS NOT NULL', [companyId, fy, since.toISOString()])
-        : await this.readers.query<{ n: number | null }>('compliance', 'SELECT MIN(series_no) AS n FROM v_tally_invoice_documents WHERE company_id = $1 AND series_key = $2 AND fy = $3 AND invoice_date >= $4::timestamp', [companyId, seriesKey, fy, since.toISOString()]);
+        ? await this.readers.query<{ n: number | null }>('customer', 'SELECT MIN(series_no) AS n FROM v_tally_credit_notes WHERE company_id = $1 AND fy = $2 AND at >= $3::timestamptz AND doc_no IS NOT NULL AND upper(doc_no) LIKE $4', [companyId, fy, since.toISOString(), ownCreditNotes(companyId)])
+        : await this.readers.query<{ n: number | null }>('compliance', 'SELECT MIN(series_no) AS n FROM v_tally_invoice_documents WHERE company_id = $1 AND series_key = $2 AND fy = $3 AND invoice_date >= $4::date AND invoiced_at >= $5::timestamptz', [companyId, seriesKey, fy, businessDateOf(since), since.toISOString()]);
     return rows[0]?.n ?? null;
   }
 
-  /** Every number issued in [from, to] of a series and year. A legal jump left no document, so it never blocks. */
-  issuedBetween(companyId: string, seriesKey: string, fy: string, from: number, to: number): Promise<{ series_no: number; doc_no: string }[]> {
-    return seriesKey === 'CN'
-      ? this.readers.query('customer', 'SELECT series_no, doc_no FROM v_tally_credit_notes WHERE company_id = $1 AND fy = $2 AND series_no BETWEEN $3 AND $4 AND doc_no IS NOT NULL ORDER BY series_no LIMIT 2000', [companyId, fy, from, to])
-      : this.readers.query('compliance', 'SELECT series_no, doc_no FROM v_tally_invoice_documents WHERE company_id = $1 AND series_key = $2 AND fy = $3 AND series_no BETWEEN $4 AND $5 ORDER BY series_no LIMIT 2000', [companyId, seriesKey, fy, from, to]);
+  /**
+   * Every number issued in [from, to] of a series and year that may still be queued. A legal jump left no document, so it never
+   * blocks; nor does a document cancelled or reversed, which is never queued now (one queued before has its job, and that is waited
+   * for). An invoice is cancelled when its order is: an IRN cancelled alone changes nothing of the sale. One the order does not
+   * show as its own goes by the document. At most 2,000 numbers, their orders by id.
+   */
+  async issuedBetween(companyId: string, seriesKey: string, fy: string, from: number, to: number): Promise<{ series_no: number }[]> {
+    if (seriesKey === 'CN') {
+      return this.readers.query('customer', 'SELECT series_no FROM v_tally_credit_notes WHERE company_id = $1 AND fy = $2 AND series_no BETWEEN $3 AND $4 AND doc_no IS NOT NULL AND NOT cancelled AND upper(doc_no) LIKE $5 ORDER BY series_no LIMIT 2000', [companyId, fy, from, to, ownCreditNotes(companyId)]);
+    }
+    const issued = await this.readers.query<{ series_no: number; order_id: string; cancelled_at: Date | null }>(
+      'compliance', 'SELECT series_no, order_id, cancelled_at FROM v_tally_invoice_documents WHERE company_id = $1 AND series_key = $2 AND fy = $3 AND series_no BETWEEN $4 AND $5 ORDER BY series_no LIMIT 2000', [companyId, seriesKey, fy, from, to],
+    );
+    const orders = await this.byIds<{ doc_id: string; cancelled: boolean }>('order', `SELECT doc_id, cancelled FROM v_tally_sales WHERE company_id = $1 AND doc_id = ANY($2::text[]) LIMIT ${ID_CHUNK}`, companyId, issued.map((i) => i.order_id));
+    const cancelled = new Map(orders.map((o) => [o.doc_id, !!o.cancelled]));
+    return issued.filter((i) => !(cancelled.get(i.order_id) ?? !!i.cancelled_at));
   }
 }
 
 /** The compliance document for an invoice: the one with the invoice's number, else the latest. */
 function pickDocument(docs: InvoiceDocumentRow[], docNo: string | null): InvoiceDocumentRow | null {
   if (!docs.length) return null;
-  return docs.find((d) => d.doc_no === docNo) ?? [...docs].sort((a, b) => (b.invoice_date?.getTime() ?? 0) - (a.invoice_date?.getTime() ?? 0))[0];
+  // Latest first by invoiced_at, the moment each was issued (compliance appends it for ordering): invoice_date is only a day
+  return docs.find((d) => d.doc_no === docNo) ?? [...docs].sort((a, b) => b.invoiced_at.getTime() - a.invoiced_at.getTime())[0];
 }

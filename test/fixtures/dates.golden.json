@@ -1,0 +1,167 @@
+{
+  "about": "The shared date cases (P9, choice-doc plans/DATES-AND-TIME.md section 12). Instants are RFC 3339 in UTC with milliseconds; business dates are YYYY-MM-DD; zones are IANA names. Every service's date.util.ts and the web's lib/time.ts must give exactly these answers, in every process time zone. Keep this file byte-identical everywhere (LF line endings): change it only in all copies at once.",
+  "version": 1,
+  "businessDateOf": [
+    { "instant": "2026-11-21T18:29:59.999Z", "dates": { "UTC": "2026-11-21", "Asia/Kolkata": "2026-11-21", "America/New_York": "2026-11-21" }, "note": "a millisecond before midnight IST" },
+    { "instant": "2026-11-21T18:30:00.000Z", "dates": { "UTC": "2026-11-21", "Asia/Kolkata": "2026-11-22", "America/New_York": "2026-11-21" }, "note": "midnight IST: the new Indian day, still the previous day in UTC" },
+    { "instant": "2026-11-21T23:59:00.000Z", "dates": { "UTC": "2026-11-21", "Asia/Kolkata": "2026-11-22", "America/New_York": "2026-11-21" }, "note": "05:29 IST" },
+    { "instant": "2026-11-22T00:00:00.000Z", "dates": { "UTC": "2026-11-22", "Asia/Kolkata": "2026-11-22", "America/New_York": "2026-11-21" }, "note": "midnight UTC is 05:30 IST" },
+    { "instant": "2026-11-22T00:10:00+05:30", "dates": { "UTC": "2026-11-21", "Asia/Kolkata": "2026-11-22", "America/New_York": "2026-11-21" }, "note": "an instant written with its offset" },
+    { "instant": "2027-03-31T18:29:59.999Z", "dates": { "UTC": "2027-03-31", "Asia/Kolkata": "2027-03-31", "America/New_York": "2027-03-31" }, "note": "the last moment of FY 2026-27 in India" },
+    { "instant": "2027-03-31T18:30:00.000Z", "dates": { "UTC": "2027-03-31", "Asia/Kolkata": "2027-04-01", "America/New_York": "2027-03-31" }, "note": "FY 2027-28 starts in India" },
+    { "instant": "2028-02-28T18:30:00.000Z", "dates": { "UTC": "2028-02-28", "Asia/Kolkata": "2028-02-29", "America/New_York": "2028-02-28" }, "note": "the leap day starts in India" },
+    { "instant": "2028-02-29T18:30:00.000Z", "dates": { "UTC": "2028-02-29", "Asia/Kolkata": "2028-03-01", "America/New_York": "2028-02-29" }, "note": "the leap day ends in India" },
+    { "instant": "2026-03-08T06:59:59.999Z", "dates": { "UTC": "2026-03-08", "Asia/Kolkata": "2026-03-08", "America/New_York": "2026-03-08" }, "note": "01:59:59.999 EST, just before New York springs forward" },
+    { "instant": "2026-03-08T07:00:00.000Z", "dates": { "UTC": "2026-03-08", "Asia/Kolkata": "2026-03-08", "America/New_York": "2026-03-08" }, "note": "03:00 EDT: 02:00 to 02:59 never happens" },
+    { "instant": "2026-03-09T03:59:59.999Z", "dates": { "UTC": "2026-03-09", "Asia/Kolkata": "2026-03-09", "America/New_York": "2026-03-08" }, "note": "the end of New York's 23-hour day" },
+    { "instant": "2026-03-09T04:00:00.000Z", "dates": { "UTC": "2026-03-09", "Asia/Kolkata": "2026-03-09", "America/New_York": "2026-03-09" }, "note": "midnight EDT" },
+    { "instant": "2026-11-01T05:30:00.000Z", "dates": { "UTC": "2026-11-01", "Asia/Kolkata": "2026-11-01", "America/New_York": "2026-11-01" }, "note": "the first 01:30 in New York (EDT)" },
+    { "instant": "2026-11-01T06:30:00.000Z", "dates": { "UTC": "2026-11-01", "Asia/Kolkata": "2026-11-01", "America/New_York": "2026-11-01" }, "note": "the second 01:30 in New York (EST)" },
+    { "instant": "2026-11-02T04:59:59.999Z", "dates": { "UTC": "2026-11-02", "Asia/Kolkata": "2026-11-02", "America/New_York": "2026-11-01" }, "note": "the end of New York's 25-hour day" },
+    { "instant": "2026-11-02T05:00:00.000Z", "dates": { "UTC": "2026-11-02", "Asia/Kolkata": "2026-11-02", "America/New_York": "2026-11-02" }, "note": "midnight EST" }
+  ],
+  "businessToday": [
+    { "now": "2026-11-21T18:29:59.999Z", "zone": "Asia/Kolkata", "date": "2026-11-21" },
+    { "now": "2026-11-21T18:30:00.000Z", "zone": "Asia/Kolkata", "date": "2026-11-22" },
+    { "now": "2026-11-21T18:30:00.000Z", "zone": "UTC", "date": "2026-11-21" },
+    { "now": "2026-11-22T03:30:00.000Z", "zone": "America/New_York", "date": "2026-11-21" }
+  ],
+  "startOfBusinessDay": [
+    { "date": "2026-11-22", "zone": "Asia/Kolkata", "instant": "2026-11-21T18:30:00.000Z" },
+    { "date": "2026-11-22", "zone": "UTC", "instant": "2026-11-22T00:00:00.000Z" },
+    { "date": "2026-11-22", "zone": "America/New_York", "instant": "2026-11-22T05:00:00.000Z" },
+    { "date": "2026-03-08", "zone": "America/New_York", "instant": "2026-03-08T05:00:00.000Z" },
+    { "date": "2026-03-09", "zone": "America/New_York", "instant": "2026-03-09T04:00:00.000Z" },
+    { "date": "2026-11-01", "zone": "America/New_York", "instant": "2026-11-01T04:00:00.000Z" },
+    { "date": "2026-11-02", "zone": "America/New_York", "instant": "2026-11-02T05:00:00.000Z" },
+    { "date": "2027-04-01", "zone": "Asia/Kolkata", "instant": "2027-03-31T18:30:00.000Z" },
+    { "date": "2028-02-29", "zone": "Asia/Kolkata", "instant": "2028-02-28T18:30:00.000Z" }
+  ],
+  "dayRange": [
+    { "from": "2026-11-22", "to": "2026-11-22", "zone": "Asia/Kolkata", "gte": "2026-11-21T18:30:00.000Z", "lt": "2026-11-22T18:30:00.000Z", "note": "one day" },
+    { "from": "2026-11-22", "to": "2026-11-22", "zone": "UTC", "gte": "2026-11-22T00:00:00.000Z", "lt": "2026-11-23T00:00:00.000Z", "note": "one day in UTC" },
+    { "from": "2026-11-01", "to": "2026-11-30", "zone": "Asia/Kolkata", "gte": "2026-10-31T18:30:00.000Z", "lt": "2026-11-30T18:30:00.000Z", "note": "a month" },
+    { "from": "2027-03-31", "to": "2027-04-01", "zone": "Asia/Kolkata", "gte": "2027-03-30T18:30:00.000Z", "lt": "2027-04-01T18:30:00.000Z", "note": "across the financial year" },
+    { "from": "2026-03-08", "to": "2026-03-08", "zone": "America/New_York", "gte": "2026-03-08T05:00:00.000Z", "lt": "2026-03-09T04:00:00.000Z", "note": "a 23-hour day" },
+    { "from": "2026-11-01", "to": "2026-11-01", "zone": "America/New_York", "gte": "2026-11-01T04:00:00.000Z", "lt": "2026-11-02T05:00:00.000Z", "note": "a 25-hour day" },
+    { "from": "2026-11-22", "to": null, "zone": "Asia/Kolkata", "gte": "2026-11-21T18:30:00.000Z", "lt": null, "note": "from only" },
+    { "from": null, "to": "2026-11-22", "zone": "Asia/Kolkata", "gte": null, "lt": "2026-11-22T18:30:00.000Z", "note": "to only" },
+    { "from": null, "to": null, "zone": "Asia/Kolkata", "gte": null, "lt": null, "note": "no range" }
+  ],
+  "dayRangeErrors": [
+    { "from": "2026-11-23", "to": "2026-11-22", "error": "INVALID_DATE_RANGE" },
+    { "from": "22/11/2026", "to": null, "error": "INVALID_DATE" },
+    { "from": null, "to": "2026-02-30", "error": "INVALID_DATE" }
+  ],
+  "daysBetween": [
+    { "from": "2026-11-22", "to": "2026-11-22", "days": 0 },
+    { "from": "2026-11-22", "to": "2026-11-23", "days": 1 },
+    { "from": "2026-11-23", "to": "2026-11-22", "days": -1 },
+    { "from": "2026-03-08", "to": "2026-03-09", "days": 1 },
+    { "from": "2026-11-01", "to": "2026-11-02", "days": 1 },
+    { "from": "2026-02-28", "to": "2026-03-01", "days": 1 },
+    { "from": "2028-02-28", "to": "2028-03-01", "days": 2 },
+    { "from": "2026-04-01", "to": "2027-03-31", "days": 364 },
+    { "from": "2026-01-01", "to": "2027-01-01", "days": 365 },
+    { "from": "2028-01-01", "to": "2029-01-01", "days": 366 }
+  ],
+  "addDays": [
+    { "date": "2026-11-22", "days": 1, "result": "2026-11-23" },
+    { "date": "2026-12-31", "days": 1, "result": "2027-01-01" },
+    { "date": "2028-02-28", "days": 1, "result": "2028-02-29" },
+    { "date": "2028-02-29", "days": 1, "result": "2028-03-01" },
+    { "date": "2026-03-01", "days": -1, "result": "2026-02-28" },
+    { "date": "2026-03-08", "days": 1, "result": "2026-03-09" },
+    { "date": "2026-11-22", "days": 0, "result": "2026-11-22" },
+    { "date": "2026-11-22", "days": -365, "result": "2025-11-22" }
+  ],
+  "addMonths": [
+    { "date": "2026-01-31", "months": 1, "result": "2026-02-28" },
+    { "date": "2028-01-31", "months": 1, "result": "2028-02-29" },
+    { "date": "2026-03-31", "months": -1, "result": "2026-02-28" },
+    { "date": "2026-08-31", "months": 1, "result": "2026-09-30" },
+    { "date": "2026-12-15", "months": 1, "result": "2027-01-15" },
+    { "date": "2028-02-29", "months": 12, "result": "2029-02-28" },
+    { "date": "2026-05-31", "months": -12, "result": "2025-05-31" },
+    { "date": "2026-11-22", "months": 0, "result": "2026-11-22" }
+  ],
+  "weekStart": [
+    { "date": "2026-11-22", "result": "2026-11-16", "note": "a Sunday belongs to the week that started on Monday" },
+    { "date": "2026-11-23", "result": "2026-11-23", "note": "a Monday" },
+    { "date": "2026-11-28", "result": "2026-11-23", "note": "a Saturday" },
+    { "date": "2027-01-01", "result": "2026-12-28", "note": "across the year" },
+    { "date": "2028-03-01", "result": "2028-02-28", "note": "across the leap day" }
+  ],
+  "monthStart": [
+    { "date": "2026-11-22", "result": "2026-11-01" },
+    { "date": "2028-02-29", "result": "2028-02-01" },
+    { "date": "2027-01-01", "result": "2027-01-01" }
+  ],
+  "financialYearOf": [
+    { "date": "2026-11-22", "label": "2026-27", "start": "2026-04-01", "end": "2027-03-31" },
+    { "date": "2027-03-31", "label": "2026-27", "start": "2026-04-01", "end": "2027-03-31" },
+    { "date": "2027-04-01", "label": "2027-28", "start": "2027-04-01", "end": "2028-03-31" },
+    { "date": "2026-01-15", "label": "2025-26", "start": "2025-04-01", "end": "2026-03-31" },
+    { "date": "2028-02-29", "label": "2027-28", "start": "2027-04-01", "end": "2028-03-31" },
+    { "date": "2099-04-01", "label": "2099-00", "start": "2099-04-01", "end": "2100-03-31" }
+  ],
+  "wallClock": [
+    { "now": "2026-11-22T03:30:00.000Z", "zone": "Asia/Kolkata", "date": "2026-11-22", "minutes": 540, "note": "09:00 IST" },
+    { "now": "2026-11-22T03:30:00.000Z", "zone": "UTC", "date": "2026-11-22", "minutes": 210 },
+    { "now": "2026-11-22T03:30:00.000Z", "zone": "America/New_York", "date": "2026-11-21", "minutes": 1350 },
+    { "now": "2026-11-21T18:29:00.000Z", "zone": "Asia/Kolkata", "date": "2026-11-21", "minutes": 1439 },
+    { "now": "2026-11-21T18:30:00.000Z", "zone": "Asia/Kolkata", "date": "2026-11-22", "minutes": 0 },
+    { "now": "2026-03-08T07:30:00.000Z", "zone": "America/New_York", "date": "2026-03-08", "minutes": 210, "note": "03:30 EDT, an hour after 01:30 EST" },
+    { "now": "2026-11-01T05:30:00.000Z", "zone": "America/New_York", "date": "2026-11-01", "minutes": 90, "note": "the first 01:30" },
+    { "now": "2026-11-01T06:30:00.000Z", "zone": "America/New_York", "date": "2026-11-01", "minutes": 90, "note": "the second 01:30" }
+  ],
+  "formatBusinessDate": [
+    { "date": "2026-11-22", "text": "22 Nov 2026" },
+    { "date": "2026-12-01", "text": "01 Dec 2026" },
+    { "date": "2026-09-05", "text": "05 Sep 2026" },
+    { "date": "2028-02-29", "text": "29 Feb 2028" }
+  ],
+  "formatInstant": [
+    { "instant": "2026-11-22T10:05:00.000Z", "zone": "Asia/Kolkata", "text": "22 Nov 2026, 3:35 pm" },
+    { "instant": "2026-11-21T18:30:00.000Z", "zone": "Asia/Kolkata", "text": "22 Nov 2026, 12:00 am" },
+    { "instant": "2026-11-22T06:30:00.000Z", "zone": "Asia/Kolkata", "text": "22 Nov 2026, 12:00 pm" },
+    { "instant": "2026-09-30T18:29:00.000Z", "zone": "Asia/Kolkata", "text": "30 Sep 2026, 11:59 pm" },
+    { "instant": "2026-11-22T10:05:00.000Z", "zone": "UTC", "text": "22 Nov 2026, 10:05 am" },
+    { "instant": "2026-11-22T10:05:00.000Z", "zone": "America/New_York", "text": "22 Nov 2026, 5:05 am" },
+    { "instant": "2026-11-01T05:30:00.000Z", "zone": "America/New_York", "text": "01 Nov 2026, 1:30 am" },
+    { "instant": "2026-11-01T06:30:00.000Z", "zone": "America/New_York", "text": "01 Nov 2026, 1:30 am" }
+  ],
+  "isRealDate": {
+    "valid": ["2026-11-22", "2028-02-29", "2000-02-29", "2026-12-31"],
+    "invalid": ["2026-02-29", "1900-02-29", "2026-13-01", "2026-00-10", "2026-11-31", "2026-11-00", "20261122", "2026-11-22T00:00:00Z", "2026-11-22 ", "22/11/2026", "2026-1-5", "", "+002026-11-22"]
+  },
+  "parseInstant": {
+    "valid": [
+      { "input": "2026-11-22T10:05:00.000Z", "instant": "2026-11-22T10:05:00.000Z" },
+      { "input": "2026-11-22T10:05:00Z", "instant": "2026-11-22T10:05:00.000Z" },
+      { "input": "2026-11-22T15:35:00+05:30", "instant": "2026-11-22T10:05:00.000Z" },
+      { "input": "2026-11-22T05:05:00-05:00", "instant": "2026-11-22T10:05:00.000Z" },
+      { "input": "2026-11-22T10:05:00.5Z", "instant": "2026-11-22T10:05:00.500Z" }
+    ],
+    "invalid": [
+      "2026-11-22T10:05:00",
+      "2026-11-22",
+      "2026-11-22 10:05:00Z",
+      "2026-11-22T10:05:00+0530",
+      "2026-11-22T10:05Z",
+      "2026-11-22T25:00:00Z",
+      "2026-02-30T10:00:00Z",
+      "2026-11-22T10:05:00.000Z[Asia/Kolkata]",
+      "1764064200000",
+      "22/11/2026 10:05"
+    ]
+  },
+  "dbDate": [
+    { "date": "2026-11-22", "db": "2026-11-22T00:00:00.000Z" },
+    { "date": "2028-02-29", "db": "2028-02-29T00:00:00.000Z" }
+  ],
+  "timeZones": {
+    "valid": ["Asia/Kolkata", "UTC", "America/New_York", "Pacific/Kiritimati", "Pacific/Pago_Pago", "Asia/Calcutta", "Etc/UTC"],
+    "invalid": ["IST", "EST", "GMT", "+05:30", "-11:00", "UTC+05:30", "330", "Nowhere/City", ""]
+  }
+}

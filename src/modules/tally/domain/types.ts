@@ -2,23 +2,29 @@
 // column for column, with numeric columns already numbers and DATE columns as YYYY-MM-DD text (pg-reader.ts).
 // Pure types: nothing here touches a database.
 
+import type { ParsedVoucher, Statutory } from './xml';
+
 export type TallyJobKind =
   | 'LEDGER_CUSTOMER' | 'LEDGER_SUPPLIER' | 'STOCK_ITEM' | 'WM_ITEM'
   | 'SALES' | 'RECEIPT' | 'PURCHASE' | 'SUPPLIER_PAYMENT' | 'CREDIT_NOTE' | 'CN_REFUND'
   | 'STOCK_TRANSFER' | 'STOCK_DOC' | 'PETTY_CASH' | 'CASH_TO_MD' | 'CONTRA';
 export type TallyAction = 'CREATE' | 'ALTER' | 'CANCEL';
-export type TallyJobState = 'QUEUED' | 'HELD' | 'SENDING' | 'SYNCED' | 'VERIFIED' | 'FAILED' | 'DLQ' | 'DRIFT' | 'SUPERSEDED' | 'RESOLVED';
+export type TallyJobState = 'QUEUED' | 'HELD' | 'SENDING' | 'SYNCED' | 'VERIFIED' | 'FAILED' | 'DLQ' | 'DRIFT' | 'SUPERSEDED' | 'RESOLVED' | 'WITHDRAWN';
 export type TallyLane = 'MASTER' | 'VOUCHER';
 export type TallyMode = 'SIMULATED' | 'REAL';
 export type TenderMode = 'CASH' | 'UPI' | 'BANK' | 'CARD' | 'CHEQUE';
 export type BankMode = Exclude<TenderMode, 'CASH'>;
 
-/** Demo TallyErrorCode, plus REFUSED_BY_AGENT, TALLY_ERROR, WRONG_COMPANY and EXPORT_TOO_LARGE (data models section 2). */
+/** Demo TallyErrorCode, plus the agent's and P4's own codes (data models section 2, P4-BUILD-CONTRACT section 4). */
 export type TallyErrorCode =
   | 'TALLY_DOWN' | 'COMPANY_NOT_OPEN' | 'NO_REPLY'
   | 'UNKNOWN_LEDGER' | 'UNKNOWN_ITEM' | 'DATE_LOCKED' | 'DUPLICATE_NUMBER' | 'DUPLICATE_LEFT_OUT'
   | 'NO_TALLY_NAME' | 'UNKNOWN_UNIT' | 'AMOUNT_MISMATCH' | 'BUILD_FAILED' | 'VOUCHER_MISSING'
-  | 'REFUSED_BY_AGENT' | 'TALLY_ERROR' | 'WRONG_COMPANY' | 'EXPORT_TOO_LARGE';
+  | 'REFUSED_BY_AGENT' | 'TALLY_ERROR' | 'WRONG_COMPANY' | 'EXPORT_TOO_LARGE'
+  | 'TALLY_STOPPED_ON_IT' | 'CHANGED_IN_TALLY' | 'VOUCHER_TYPE_UNSAFE' | 'IDENTITY_MISMATCH' | 'EXPORT_SHAPE' | 'WRONG_ACTION' | 'NOT_APPLIED' | 'MASTER_CHANGED' | 'MASTER_DIFFERS' | 'PERIOD_NOT_SHOWN' | 'MOVED';
+
+/** What the app and Tally last agreed on for a document. `sent` null: a version of Tally's, compared as one; else what the app says of its IRN and e-way bill. */
+export interface VoucherAgreed { parsed: ParsedVoucher | null; cancelled: boolean; sent: Statutory | null; whole: boolean }
 
 /** What needs a Tally name, for Fix mapping (demo TallyProblemSubject). */
 export interface ProblemSubject {
@@ -39,12 +45,14 @@ export interface MappingData {
   godown: string;
   wmPrefix: string;
   wmStockGroup: string;
-  priceUdf: { tag: string; index: number; lulu: string };
+  priceUdf: { tag: string; index: number };
   debtorsGroup: string;
   creditorsGroup: string;
   units: UnitEntry[];
   backupWindows: { from: string; to: string }[];
   sendSalesCancel: boolean;
+  /** What an unsafe voucher type does (P4 4.8). */
+  typeCheck: 'OFF' | 'WARN' | 'HOLD';
 }
 
 /**
@@ -83,6 +91,8 @@ export interface CustomerRow {
   tally_group: string | null; tally_group_pending: string | null; channel: string | null; default_price_level: string | null;
   sister_company: string | null; gstin: string | null; state_code: string | null; pincode: string | null; address: string | null;
   credit_days: number | null; at: Date; key: string;
+  /** S2 credit terms (jsonb): null means "Days" (credit_days); otherwise MONTHLY, HALF_MONTHLY, WEEKLY or CUSTOM. */
+  credit_cycle: Record<string, unknown> | null;
 }
 
 export interface SupplierRow {
@@ -111,6 +121,8 @@ export interface SalesRow {
   sister_company: string | null; place_of_supply: string | null; is_inter_state: boolean; delivery_required: boolean; credit_amount: number;
   subtotal: number; cgst_amount: number; sgst_amount: number; igst_amount: number; extra_charges: number; discount_amount: number;
   round_off: number; grand_total: number;
+  /** The bill's due date, computed once at invoicing and stored by order-sales (S2); null when it has none. */
+  due_date: string | null;
 }
 
 export interface SalesLineRow {
@@ -119,10 +131,11 @@ export interface SalesLineRow {
   taxable_amount: number; cgst_amount: number; sgst_amount: number; igst_amount: number; line_total: number;
 }
 
+/** invoice_date: the document's business date (a DATE, YYYY-MM-DD); invoiced_at: the moment it was issued, for ordering. */
 export interface InvoiceDocumentRow {
   company_id: string; order_id: string; document_id: string; doc_no: string; series_key: string | null; fy: string | null; series_no: number | null;
-  invoice_date: Date | null; einvoice_status: string | null; irn: string | null; ack_no: string | null; ack_date: Date | null; signed_qr: string | null;
-  is_sandbox: boolean; cancelled_at: Date | null; key: string;
+  invoice_date: string; einvoice_status: string | null; irn: string | null; ack_no: string | null; ack_date: Date | null; signed_qr: string | null;
+  is_sandbox: boolean; cancelled_at: Date | null; key: string; invoiced_at: Date;
 }
 
 export interface EwayBillRow {
@@ -135,7 +148,8 @@ export interface ReceiptRow {
   at: Date; ready: boolean; key: string;
 }
 export interface ReceiptAllocationRow { doc_id: string; allocation_id: string; bill_id: string; ref: string; amount: number; bill_order_id: string | null; bill_opening: boolean }
-export interface ReceiptTenderRow { doc_id: string; component_id: string; mode: TenderMode; amount: number; reference: string | null; bank_name: string | null; cheque_date: Date | null }
+/** cheque_date: the date written on the cheque, a business date (a DATE, YYYY-MM-DD). */
+export interface ReceiptTenderRow { doc_id: string; component_id: string; mode: TenderMode; amount: number; reference: string | null; bank_name: string | null; cheque_date: string | null }
 
 export interface CreditNoteRow {
   company_id: string; doc_id: string; doc_no: string | null; series_no: number | null; fy: string | null; kind: string; status: string;
@@ -212,8 +226,15 @@ export interface Book {
   godowns: Map<string, GodownRow>;
   banks: Map<string, BankRow>;
   heads: Map<string, HeadRow>;
+  /** What the price UDF carries for each price level's code (inventory v_price_levels); null: the code. */
+  priceLevels: Map<string, string | null>;
   /** Today's Indian business date: a master's docDate. */
   today: string;
+  /**
+   * A ledger alteration with no default credit period sends an empty BILLCREDITPERIOD, so a period set earlier is cleared in Tally
+   * (S2-7). TALLY_CLEAR_CREDIT_PERIOD=false leaves it out, as before, should TallyPrime refuse the empty element (E28). Absent: on.
+   */
+  clearCreditPeriod?: boolean;
 }
 
 export interface SalesDoc { h: SalesRow; lines: SalesLineRow[]; document: InvoiceDocumentRow | null; eway: EwayBillRow | null }

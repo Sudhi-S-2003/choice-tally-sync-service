@@ -9,10 +9,19 @@ import { ConsoleActionsService } from './console/console-actions.service';
 import { ConsoleReadService } from './console/console-read.service';
 import { TallyConsoleController } from './console/console.controller';
 import { DifferencesService } from './console/differences.service';
+import { NameFixesService } from './console/name-fixes.service';
 import { NightlyService } from './console/nightly.service';
+import { AlertsService } from './alerts/alerts.service';
+import { CountersService } from './pull/counters.service';
+import { DayTotalsService } from './pull/day-totals.service';
+import { EffectsService } from './pull/effects.service';
+import { PullRequestsService } from './pull/requests.service';
+import { PullService } from './pull/pull.service';
+import { WakeService } from './queue/wake.service';
 import { MappingService } from './mapping/mapping.service';
 import { QueueService } from './queue/queue.service';
 import { ScanService } from './queue/scan.service';
+import { TallyEventsConsumer } from './queue/events.consumer';
 import { OwnerReaderService } from './sources/owner-reader.service';
 import { ReadsService } from './reads/reads.service';
 import { ReconcileService } from './reads/reconcile.service';
@@ -28,13 +37,22 @@ import { ExternalAuthGuard } from '../../common/guards/external-auth.guard';
     MappingService,
     QueueService,
     ScanService,
+    TallyEventsConsumer,
     TallyAuditService,
     ConnectionsService,
     ConnectionsAdminService,
     ConsoleReadService,
     ConsoleActionsService,
     DifferencesService,
+    NameFixesService,
     NightlyService,
+    AlertsService,
+    WakeService,
+    EffectsService,
+    DayTotalsService,
+    PullRequestsService,
+    CountersService,
+    PullService,
     ReconcileService,
     ReadsService,
     CustomerGroupClient,

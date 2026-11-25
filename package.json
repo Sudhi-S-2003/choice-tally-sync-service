@@ -13,8 +13,17 @@
     "db:reset": "node scripts/db-reset.js",
     "db:reader-password": "node scripts/set-reader-password.js",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\"",
+    "test:list-filters": "ts-node test/list-filters-exercise.ts",
     "test:uuidv7": "ts-node test/uuidv7-check.ts",
-    "test:exercise": "npm run test:uuidv7 && ts-node test/exercise.ts"
+    "test:dates": "ts-node test/dates-exercise.ts",
+    "test:bounded-reads": "ts-node test/bounded-reads.ts",
+    "test:exercise": "npm run test:uuidv7 && npm run test:dates && npm run test:bounded-reads && ts-node test/exercise.ts",
+    "test:sync-db": "ts-node test/sync-db.ts",
+    "test:owner-views": "ts-node test/owner-views.ts",
+    "test:real-agent": "ts-node test/real-agent.ts",
+    "test:sync-volume": "ts-node test/sync-volume.ts",
+    "test:sync-memory": "node test/run-memory.js",
+    "test:zones": "node test/run-zones.js"
   },
   "dependencies": {
     "@fastify/cookie": "^9.4.0",
@@ -31,6 +40,7 @@
     "fastify": "^4.28.1",
     "ioredis": "^5.4.1",
     "jsonwebtoken": "^9.0.2",
+    "kafkajs": "^2.2.4",
     "nestjs-pino": "^4.6.1",
     "pg": "^8.13.1",
     "pino": "^10.4.0",

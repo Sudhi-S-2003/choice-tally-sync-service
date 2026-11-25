@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Put, Query, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Param, Post, Put, Query, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { FastifyReply } from 'fastify';
 import { PERMISSIONS } from '../../../common/constants/permissions.constant';
@@ -15,9 +15,10 @@ import { ConsoleActionsService } from './console-actions.service';
 import { ConsoleReadService } from './console-read.service';
 import { DifferencesService } from './differences.service';
 import {
-  ChipsQueryDto, ConnectionModeDto, CreateConnectionDto, DifferencesListQueryDto, FixDto, JobsListQueryDto, MappingEditDto, NoteDto, PauseDto, SearchQueryDto, SeriesExpectedDto,
-  SyncStartDto, TenderBankDto, XmlQueryDto,
+  ChipsQueryDto, ConnectionModeDto, CreateConnectionDto, CursorListDto, DatedListDto, DifferencesListQueryDto, FixDto, JobsListQueryDto, MappingEditDto, NameFixDto, NameFixesListQueryDto, NoteDto, PauseDto, SeenDto, SettleDto, SearchQueryDto,
+  SeriesExpectedDto, SyncStartDto, TenderBankDto, XmlQueryDto,
 } from './dto/console.dto';
+import { NameFixesService } from './name-fixes.service';
 import { NightlyService } from './nightly.service';
 
 /**
@@ -36,12 +37,20 @@ export class TallyConsoleController {
     private readonly nightly: NightlyService,
     private readonly connections: ConnectionsAdminService,
     private readonly bringIns: BringInService,
+    private readonly nameFixes: NameFixesService,
   ) {}
 
   @Get('chips')
   @ApiOperation({ summary: 'The Tally chip word for up to 100 document refs. No values, no names' })
   chips(@CompanyId() companyId: string, @Query() q: ChipsQueryDto) {
     return this.read.chips(companyId, q.refs);
+  }
+
+  /** Beside every figure fed by Tally, so for everyone signed in, as the chip: times and counts, no values, no names. */
+  @Get('freshness')
+  @ApiOperation({ summary: 'How fresh Tally’s side is: last heard, whether it answers, changes not read, open differences, waiting pushes' })
+  freshness(@CompanyId() companyId: string) {
+    return this.read.freshness(companyId);
   }
 
   @Get('not-yet')
@@ -67,16 +76,73 @@ export class TallyConsoleController {
 
   @Get('search')
   @RequirePermissions(PERMISSIONS.TALLY_VIEW)
-  @ApiOperation({ summary: 'Jobs by document number, party or ERP reference; latest 50' })
+  @ApiOperation({ summary: 'Jobs by document number, party or ERP reference, newest first, and by document dates; keyset pages (cursor)' })
   search(@CompanyId() companyId: string, @Query() q: SearchQueryDto) {
-    return this.read.search(companyId, q.q);
+    return this.read.search(companyId, q);
   }
 
   @Get('jobs')
   @RequirePermissions(PERMISSIONS.TALLY_VIEW)
-  @ApiOperation({ summary: 'Every job, newest first, by state, lane and kind; keyset pages (cursor)' })
+  @ApiOperation({ summary: 'Every job, newest first, by state, lane, kind and document dates; keyset pages (cursor)' })
   jobs(@CompanyId() companyId: string, @Query() q: JobsListQueryDto) {
     return this.read.listJobs(companyId, q);
+  }
+
+  @Get('nightly')
+  @RequirePermissions(PERMISSIONS.TALLY_VIEW)
+  @ApiOperation({ summary: 'The nightly checks, newest first; keyset pages (cursor)' })
+  nightlyRuns(@CompanyId() companyId: string, @Query() q: DatedListDto) {
+    return this.read.listNightly(companyId, q);
+  }
+
+  @Get('series')
+  @RequirePermissions(PERMISSIONS.TALLY_VIEW)
+  @ApiOperation({ summary: 'Each series’ expected next number, by series and year; keyset pages (cursor)' })
+  seriesList(@CompanyId() companyId: string, @Query() q: CursorListDto) {
+    return this.read.listSeries(companyId, q);
+  }
+
+  @Get('voucher-types')
+  @RequirePermissions(PERMISSIONS.TALLY_VIEW)
+  @ApiOperation({ summary: 'Voucher types as Tally holds them, with why a number could change there; keyset pages (cursor)' })
+  voucherTypes(@CompanyId() companyId: string, @Query() q: CursorListDto) {
+    return this.read.listVoucherTypes(companyId, q);
+  }
+
+  @Get('pull')
+  @RequirePermissions(PERMISSIONS.TALLY_VIEW)
+  @ApiOperation({ summary: 'What is read from Tally and how far it got; keyset pages (cursor)' })
+  pull(@CompanyId() companyId: string, @Query() q: CursorListDto) {
+    return this.read.listPull(companyId, q);
+  }
+
+  @Post('pull/:id/resume')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Go on with a read that stopped after it failed' })
+  resumePull(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string) {
+    return this.connections.resumePull(companyId, user, id);
+  }
+
+  @Get('name-fixes')
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Names given for Tally, a person’s and the automatic ones; keyset pages (cursor)' })
+  listNameFixes(@CompanyId() companyId: string, @Query() q: NameFixesListQueryDto) {
+    return this.nameFixes.list(companyId, q);
+  }
+
+  @Put('name-fixes/:id')
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Change a name given for Tally' })
+  changeNameFix(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() body: NameFixDto) {
+    return this.nameFixes.change(companyId, user, id, body.tallyName);
+  }
+
+  @Delete('name-fixes/:id')
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Remove a name given for Tally: the next round resolves it again, or raises the job again' })
+  removeNameFix(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string) {
+    return this.nameFixes.remove(companyId, user, id);
   }
 
   @Get('jobs/:id')
@@ -88,7 +154,7 @@ export class TallyConsoleController {
 
   @Get('differences')
   @RequirePermissions(PERMISSIONS.TALLY_VIEW)
-  @ApiOperation({ summary: 'Every difference, newest first, by state and kind; keyset pages (cursor)' })
+  @ApiOperation({ summary: 'Every difference, newest first, by state, kind and when it was found; keyset pages (cursor)' })
   differencesList(@CompanyId() companyId: string, @Query() q: DifferencesListQueryDto) {
     return this.read.listDifferences(companyId, q);
   }
@@ -163,40 +229,40 @@ export class TallyConsoleController {
   @HttpCode(200)
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
   @ApiOperation({ summary: 'Re-send the app’s version of an edited or deleted voucher' })
-  resend(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string) {
-    return this.differences.resend(companyId, user, id);
+  resend(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() body: SeenDto) {
+    return this.differences.resend(companyId, user, id, new Date(), body?.seen);
   }
 
   @Post('differences/:id/accept')
   @HttpCode(200)
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
   @ApiOperation({ summary: 'Accept Tally’s version with a note; the document does not change' })
-  accept(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() body: NoteDto) {
-    return this.differences.accept(companyId, user, id, body.note);
+  accept(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() body: SettleDto) {
+    return this.differences.accept(companyId, user, id, body.note, new Date(), body.seen);
   }
 
   @Post('differences/:id/resolve')
   @HttpCode(200)
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
   @ApiOperation({ summary: 'Resolve a difference with a note. A half-done bring-in: the stock it moved is taken back first' })
-  resolveDifference(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @AccessToken() token: string, @Param('id', SafeIdPipe) id: string, @Body() body: NoteDto) {
-    return this.differences.resolve(companyId, user, id, body.note, token);
+  resolveDifference(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @AccessToken() token: string, @Param('id', SafeIdPipe) id: string, @Body() body: SettleDto) {
+    return this.differences.resolve(companyId, user, id, body.note, token, body.seen);
   }
 
   @Post('differences/:id/removed')
   @HttpCode(200)
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
   @ApiOperation({ summary: 'Record that an entry made only in Tally was deleted there' })
-  removed(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() body: NoteDto) {
-    return this.differences.removed(companyId, user, id, body.note);
+  removed(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() body: SettleDto) {
+    return this.differences.removed(companyId, user, id, body.note, body.seen);
   }
 
   @Post('differences/:id/bring-in')
   @HttpCode(200)
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
   @ApiOperation({ summary: 'Bring an entry made only in Tally into the ERP through the owners’ routes, checked first; a second call resumes a half-done one' })
-  bringIn(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @AccessToken() token: string, @Param('id', SafeIdPipe) id: string) {
-    return this.bringIns.bringIn(companyId, user, token, id);
+  bringIn(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @AccessToken() token: string, @Param('id', SafeIdPipe) id: string, @Body() body: SeenDto) {
+    return this.bringIns.bringIn(companyId, user, token, id, new Date(), body?.seen);
   }
 
   @Post('nightly')
@@ -230,9 +296,25 @@ export class TallyConsoleController {
 
   @Get('connections')
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
-  @ApiOperation({ summary: 'This company’s pairings with external apps, with health' })
-  listConnections(@CompanyId() companyId: string) {
-    return this.connections.list(companyId);
+  @ApiOperation({ summary: 'This company’s pairings with external apps, with health; keyset pages (cursor)' })
+  listConnections(@CompanyId() companyId: string, @Query() q: CursorListDto) {
+    return this.connections.list(companyId, q);
+  }
+
+  @Post('connections/:id/resume')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Send and read again after Tally stopped twice (all companies of that agent)' })
+  resumeConnection(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() body: NoteDto) {
+    return this.connections.resume(companyId, user, id, body.note);
+  }
+
+  @Post('connections/:id/release')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Send again after a backup was restored in Tally, once everything was listed again' })
+  releaseConnection(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() body: NoteDto) {
+    return this.connections.release(companyId, user, id, body.note);
   }
 
   @Post('connections')

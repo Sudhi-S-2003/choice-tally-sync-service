@@ -1,8 +1,9 @@
 // tally-sync-service: the demo's a5.test.ts cases for Stage 1 (queue, retries, needs-a-person, never twice, every document
 // type, arithmetic, two companies, who sees what, bills across godowns, entries and edits made directly in Tally, the nightly
 // check, the findings from the browser test) plus the external app guard (plan 5A) and the customer group write-back.
-// Fake Prisma, fake owner views, fake Redis and a small fake Tally (test/fakes.ts): nothing connects anywhere.
-// Run on staging or CI only: `npm run test:exercise`. Not run on the development machine (no local test runs).
+// A real PostgreSQL (the services' own statements run as they are), fake owner views, fake Redis and a small fake Tally
+// (test/fakes.ts). Each case has databases of its own, emptied before it, on the server SYNC_TEST_ADMIN_URL names: a throwaway
+// postgres:18-alpine, used for nothing else. Run it with `npm run test:exercise`.
 //
 // Stage 3 bring-in is at the end: every kind, every refusal, resume after a partial failure, never queued back, and the check
 // that a dry run calls nobody's apply (fake owner routes). Not ported here: Scenario 23, the golden checks,
@@ -15,13 +16,18 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { createHash, generateKeyPairSync, randomUUID } from 'crypto';
 import * as jwt from 'jsonwebtoken';
-import { FakePrisma, FakeReaders, FakeRedis } from './fakes';
+import type { PrismaClient } from '@prisma/client';
+import { clientOf, dropDatabases, emptyDatabase, makeDatabase, urlOf } from './db';
+import { checkTransitions } from './transitions';
+import { FakeReaders, FakeRedis, PRICE_LEVELS, priceLevelRows } from './fakes';
+import { FakeTally } from './fake-tally';
+import { businessDateOf } from '../src/common/utils/date.util';
 import { lineAmounts, orderTotals } from '../src/modules/tally/domain/calc';
 import { defaultMapping, resolveUnit, unitsFromTally, UNCHECKED_RENAME } from '../src/modules/tally/domain/mapping';
 import { refOf } from '../src/modules/tally/domain/rules';
 import type { Book } from '../src/modules/tally/domain/types';
 import * as V from '../src/modules/tally/domain/vouchers';
-import { LEDGER_LISTS, filled, kids, num, parseVoucher, parseXml, val, voucherBalance } from '../src/modules/tally/domain/xml';
+import { LEDGER_LISTS, filled, kids, num, parseVoucher, parseXml, plainLines, val, voucherBalance } from '../src/modules/tally/domain/xml';
 import { OwnerReaderService } from '../src/modules/tally/sources/owner-reader.service';
 import { MappingService } from '../src/modules/tally/mapping/mapping.service';
 import { QueueService } from '../src/modules/tally/queue/queue.service';
@@ -44,7 +50,18 @@ import type { OwnerAnswer } from '../src/infrastructure/clients/owner-commands.c
 import { BringInService } from '../src/modules/tally/bring-in/bring-in.service';
 import type { ParsedVoucher } from '../src/modules/tally/domain/xml';
 import { ServiceUnavailableException } from '@nestjs/common';
-import { causeFor, readMasterList, readVouchers } from '../src/modules/tally/domain/reconcile';
+import { causeKey, CauseTally, readLightRows, readMasterList, readVouchers, readVoucherTypes, sameVoucher, unsafeSeries } from '../src/modules/tally/domain/reconcile';
+import { BringInRefused, kindOf, planBringIn } from '../src/modules/tally/domain/bring-in';
+import { documentsOf, TallyEventsConsumer } from '../src/modules/tally/queue/events.consumer';
+import { AlertsService } from '../src/modules/tally/alerts/alerts.service';
+import { CountersService } from '../src/modules/tally/pull/counters.service';
+import { DayTotalsService } from '../src/modules/tally/pull/day-totals.service';
+import { EffectsService } from '../src/modules/tally/pull/effects.service';
+import { PullService } from '../src/modules/tally/pull/pull.service';
+import { PullRequestsService } from '../src/modules/tally/pull/requests.service';
+import { NameFixesService } from '../src/modules/tally/console/name-fixes.service';
+import { WakeService } from '../src/modules/tally/queue/wake.service';
+import { OutboxService } from '../src/infrastructure/messaging/outbox.service';
 import type { RequestAgent } from '../src/common/guards/external-auth.guard';
 
 // ---------------------------------------------------------------------------
@@ -75,159 +92,37 @@ const it = (name: string, fn: () => Promise<void>) => cases.push([name, fn]);
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
-const ist = (d: Date) => new Date(d.getTime() + 330 * 60_000).toISOString().slice(0, 10);
+/** The business date of an instant (the date module, P9). */
+const ist = (d: Date) => businessDateOf(d);
 const ADMIN = { id: 'usr-arun', code: 'ARUN', name: 'Arun', email: '', roleId: 'r', roleCode: 'ADMIN', roleName: 'Admin', permissions: ['*'], sessionId: 's', companies: ['CTL', 'FS'] };
 const AGENT: RequestAgent = { clientId: 'ext_0123456789abcdef', clientType: 'TALLY_CONNECTOR', companies: ['CTL', 'FS'], permissions: ['tally_agent:jobs', 'tally_agent:upload', 'tally_agent:status'], jti: 'j' };
-const config = { get: (_k: string, d?: string) => d } as any;
+/** Never inside office hours, so no case depends on the time of day it runs at; the budget has its own suite (test:sync-db). */
+const config = { get: (k: string, d?: string) => (k === 'TALLY_OFFICE_HOURS' ? '00:00-00:00' : d) } as any;
 
-interface FakeVoucher { masterId: number; alterId: number; remoteId: string | null; xml: string; cancelled: boolean; deleted: boolean; number: string | null; type: string }
-
-class FakeTally {
-  vouchers: FakeVoucher[] = [];
-  masters: { type: string; name: string }[] = [];
-  /** What the master export lists (EXPORT_MASTERS). */
-  masterList: { type: string; name: string; parent?: string; decimals?: number }[] = [];
-  /** Opening balances (debit positive) and opening stock, as Tally held them before the sync start. */
-  openingLedgers = new Map<string, number>();
-  openingStock = new Map<string, number>();
-  company = 'CHOICE TRADE LINKS';
-  next = 90001;
-  /** Alteration ids start above the watermark the test world pairs with (see world()). */
-  alter = 100;
-  closed = false;
-  loseNext = false;
-  locked = false;
-  unknownLedger: string | null = null;
-  duplicateNext = false;
-
-  answer(step: string, request: any): any {
-    if (this.closed) return { outcome: 'TALLY_DOWN', agentError: 'Port 9000 refused' };
-    if (request.kind === 'IMPORT_VOUCHERS' || request.kind === 'IMPORT_MASTERS') return this.import(request.xml);
-    return { outcome: 'EXPORTED', exportXml: this.export(request) };
-  }
-
-  private import(envelope: string): any {
-    const msg = parseXml(envelope).children.find((c) => c.tag === 'BODY')!.children.find((c) => c.tag === 'DATA')!.children[0];
-    const node = msg.children[0];
-    const inner = envelope.slice(envelope.indexOf('<TALLYMESSAGE'), envelope.lastIndexOf('</TALLYMESSAGE>')).replace(/^<TALLYMESSAGE[^>]*>/, '');
-    if (node.tag !== 'VOUCHER') {
-      this.masters.push({ type: node.tag, name: node.attrs.NAME });
-      return { outcome: 'REPLIED', tallyReply: `<RESPONSE><CREATED>1</CREATED><ERRORS>0</ERRORS><LASTMID>${this.next++}</LASTMID></RESPONSE>` };
-    }
-    const p = parseVoucher(inner);
-    const err = (text: string) => ({ outcome: 'REPLIED', tallyReply: `<RESPONSE><CREATED>0</CREATED><ERRORS>1</ERRORS><LINEERROR>${text}</LINEERROR></RESPONSE>` });
-    if (this.unknownLedger && p.ledgers.some((l) => l.ledger === this.unknownLedger)) return err(`Ledger '${this.unknownLedger}' does not exist!`);
-    if (this.locked) return err('Voucher date is locked for this period');
-    const action = node.attrs.ACTION;
-    const live = this.vouchers.filter((x) => !x.deleted);
-    if (action === 'Create') {
-      if (this.duplicateNext || (p.number && live.some((x) => x.type === p.voucherType && x.number === p.number))) {
-        this.duplicateNext = false;
-        return err(`Voucher Number '${p.number}' already exists!`);
-      }
-      const masterId = this.next++;
-      this.vouchers.push({ masterId, alterId: ++this.alter, remoteId: node.attrs.REMOTEID, xml: inner, cancelled: false, deleted: false, number: p.number, type: p.voucherType });
-      if (this.loseNext) {
-        this.loseNext = false;
-        return { outcome: 'NO_REPLY', agentError: 'No answer within 60 seconds' };
-      }
-      return { outcome: 'REPLIED', tallyReply: `<RESPONSE><CREATED>1</CREATED><ALTERED>0</ALTERED><ERRORS>0</ERRORS><LASTVCHID>${masterId}</LASTVCHID></RESPONSE>` };
-    }
-    const v = live.find((x) => x.remoteId === node.attrs.REMOTEID);
-    if (!v) return err('Voucher does not exist');
-    if (action === 'Cancel') v.cancelled = true;
-    else v.xml = inner;
-    v.alterId = ++this.alter;
-    return { outcome: 'REPLIED', tallyReply: `<RESPONSE><CREATED>0</CREATED><ALTERED>${action === 'Alter' ? 1 : 0}</ALTERED><CANCELLED>${action === 'Cancel' ? 1 : 0}</CANCELLED><ERRORS>0</ERRORS><LASTVCHID>${v.masterId}</LASTVCHID></RESPONSE>` };
-  }
-
-  private withIds(v: FakeVoucher) {
-    return v.xml.replace(/^(<VOUCHER[^>]*>)/, `$1<MASTERID>${v.masterId}</MASTERID><ALTERID>${v.alterId}</ALTERID>${v.cancelled ? '<ISCANCELLED>Yes</ISCANCELLED>' : ''}`);
-  }
-
-  private envelope(body: string, company = this.company) {
-    return `<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY><DESC><STATICVARIABLES><SVCURRENTCOMPANY>${company}</SVCURRENTCOMPANY></STATICVARIABLES></DESC><DATA><COLLECTION>${body}</COLLECTION></DATA></BODY></ENVELOPE>`;
-  }
-
-  private export(request: any): string {
-    if (request.kind === 'EXPORT_MASTER_BY_NAME') {
-      const m = this.masters.find((x) => x.name.toLowerCase() === String(request.params.name).toLowerCase());
-      return m ? `<ENVELOPE><${m.type} NAME="${m.name.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"/></ENVELOPE>` : '<ENVELOPE></ENVELOPE>';
-    }
-    const live = this.vouchers.filter((x) => !x.deleted);
-    const v = request.kind === 'EXPORT_VOUCHER_BY_MASTERID' ? live.find((x) => x.masterId === request.params.masterId) : live.find((x) => x.remoteId === request.params.remoteId);
-    if (!v) return '<ENVELOPE></ENVELOPE>';
-    return `<ENVELOPE><BODY><DATA><TALLYMESSAGE>${this.withIds(v)}</TALLYMESSAGE></DATA></BODY></ENVELOPE>`;
-  }
-
-  /** What the agent would upload for a read request, as Tally exports it. */
-  exportFor(kind: string, params: any, company = this.company): string {
-    const live = this.vouchers.filter((x) => !x.deleted);
-    const dateOf = (v: FakeVoucher) => parseVoucher(v.xml).date;
-    switch (kind) {
-      case 'EXPORT_ALTERED_SINCE':
-        return this.envelope(live.filter((v) => v.alterId > Number(params.alterIdAfter ?? 0)).map((v) => this.withIds(v)).join(''), company);
-      case 'EXPORT_DAY': {
-        const from = params.from ?? params.date;
-        const to = params.to ?? params.date;
-        return this.envelope(live.filter((v) => dateOf(v) >= from && dateOf(v) <= to).map((v) => this.withIds(v)).join(''), company);
-      }
-      case 'EXPORT_LEDGER_BALANCES': {
-        const { ledgers } = this.books();
-        return this.envelope([...ledgers].map(([n, d]) => `<LEDGER NAME="${n}"><CLOSINGBALANCE>${(-d).toFixed(2)}</CLOSINGBALANCE></LEDGER>`).join(''), company);
-      }
-      case 'EXPORT_STOCK_SUMMARY': {
-        const { stock } = this.books();
-        return this.envelope([...stock].map(([n, q]) => `<STOCKITEM NAME="${n}"><CLOSINGBALANCE>${q.toFixed(3)} Nos</CLOSINGBALANCE></STOCKITEM>`).join(''), company);
-      }
-      case 'EXPORT_MASTERS':
-        return this.envelope(this.masterList.map((m) => `<${m.type} NAME="${m.name}">${m.parent ? `<PARENT>${m.parent}</PARENT>` : ''}${m.decimals != null ? `<DECIMALPLACES> ${m.decimals}</DECIMALPLACES>` : ''}</${m.type}>`).join(''), company);
-      default:
-        return this.envelope('', company);
-    }
-  }
-
-  /** Closing balances (debit positive) and quantities: the opening plus every live voucher. */
-  books() {
-    const ledgers = new Map(this.openingLedgers);
-    const stock = new Map(this.openingStock);
-    for (const v of this.vouchers.filter((x) => !x.deleted && !x.cancelled)) {
-      const p = parseVoucher(v.xml);
-      for (const l of p.ledgers) ledgers.set(l.ledger, Math.round(((ledgers.get(l.ledger) ?? 0) - l.amount) * 100) / 100);
-      for (const s of p.stock) stock.set(s.item, Math.round(((stock.get(s.item) ?? 0) + s.qty) * 1000) / 1000);
-    }
-    return { ledgers, stock };
-  }
-
-  /** Someone edits a voucher directly in Tally: every `from` in it becomes `to`. */
-  edit(masterId: number, from: string, to: string) {
-    const v = this.vouchers.find((x) => x.masterId === masterId)!;
-    v.xml = v.xml.split(from).join(to);
-    v.alterId = ++this.alter;
-    return v;
-  }
-
-  /** Someone deletes a voucher directly in Tally. */
-  delete(masterId: number) {
-    this.vouchers.find((x) => x.masterId === masterId)!.deleted = true;
-  }
-
-  /** An entry made only in Tally: no ERP reference. Ledgers only. */
-  direct(type: string, date: string, number: string | null, lines: [string, number, boolean][]) {
-    const ledgers = lines.map(([n, a, party]) => `<ALLLEDGERENTRIES.LIST><LEDGERNAME>${n}</LEDGERNAME><ISDEEMEDPOSITIVE>${a < 0 ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE><ISPARTYLEDGER>${party ? 'Yes' : 'No'}</ISPARTYLEDGER><AMOUNT>${a.toFixed(2)}</AMOUNT></ALLLEDGERENTRIES.LIST>`).join('');
-    const xml = `<VOUCHER VCHTYPE="${type}" ACTION="Create"><DATE>${date.replace(/-/g, '')}</DATE><VOUCHERTYPENAME>${type}</VOUCHERTYPENAME>${number ? `<VOUCHERNUMBER>${number}</VOUCHERNUMBER>` : ''}<NARRATION>Entered in Tally</NARRATION>${ledgers}</VOUCHER>`;
-    const v: FakeVoucher = { masterId: this.next++, alterId: ++this.alter, remoteId: null, xml, cancelled: false, deleted: false, number, type };
-    this.vouchers.push(v);
-    return v;
-  }
-
-  byNumber(number: string) {
-    return this.vouchers.find((x) => !x.deleted && x.number === number)!;
-  }
+// One database per world of a case, emptied before it is used
+const databases: PrismaClient[] = [];
+const names: string[] = [];
+let inUse = 0;
+async function nextDatabase(): Promise<any> {
+  const i = inUse++;
+  if (!databases[i]) databases[i] = clientOf((names[i] = await makeDatabase(`ex${i}_${process.pid}`, { probe: true })));
+  await emptyDatabase(databases[i]);
+  // A case may put its own function over the client's (watchLock): a plain object in front of it keeps that to the case
+  const client: any = databases[i];
+  const own = new Map<string | symbol, unknown>();
+  return new Proxy({}, {
+    get: (_t, k) => {
+      if (own.has(k)) return own.get(k);
+      const v = client[k];
+      return typeof v === 'function' ? v.bind(client) : v;
+    },
+    set: (_t, k, v) => (own.set(k, v), true),
+  }) as PrismaClient;
 }
 
+
 interface World {
-  prisma: FakePrisma;
+  prisma: any;
   readers: FakeReaders;
   tally: FakeTally;
   owners: OwnerReaderService;
@@ -243,16 +138,20 @@ interface World {
   bringIns: BringInService;
   ownerCalls: FakeOwnerCommands;
   writeBack: GroupWriteBackService;
+  pull: PullService;
+  fixes: NameFixesService;
+  requests: PullRequestsService;
   now: Date;
 }
 
 async function world(company = 'CTL'): Promise<World> {
-  const prisma = new FakePrisma();
+  const prisma = await nextDatabase();
   const readers = new FakeReaders();
   const now = new Date();
   const old = new Date(now.getTime() - 3 * DAY);
   readers.set('v_system_settings', [{ company_id: company, office_cash_ledger: 'CASH IN HAND - OFFICE', md_cash_ledger: 'CASH TAKEN BY MD', company_state_code: '32' }]);
   readers.set('v_tally_sales_ledgers', [{ company_id: company, discount_ledger: company === 'FS' ? 'DISCOUNT ALLOWED' : 'Trade Discount', freight_ledger: company === 'FS' ? 'PACKING AND FORWARDING' : 'CARRIAGE OUTWARDS' }]);
+  readers.set('v_price_levels', priceLevelRows(company));
   readers.set('v_company_master', [{ company_id: company, tally_name: defaultMapping(company).tallyCompany }]);
   readers.set('v_tally_godowns', [
     { company_id: company, godown_id: 'gdn-chk', code: 'CHK', name: 'Chackai', tally_posting: 'MAIN_LOCATION', is_active: true },
@@ -276,44 +175,59 @@ async function world(company = 'CTL'): Promise<World> {
 
   const owners = new OwnerReaderService(readers as any);
   const mapping = new MappingService(owners);
-  const queue = new QueueService(owners, mapping);
+  const reconcile = new ReconcileService(new EffectsService());
+  const queue = new QueueService(owners, mapping, reconcile);
   const connections = new ConnectionsService(prisma as any);
   const audit = new TallyAuditService();
-  const reconcile = new ReconcileService();
-  const nightly = new NightlyService(prisma as any, connections, audit, reconcile, owners, mapping);
-  const reads = new ReadsService(prisma as any, connections, reconcile, nightly, queue, mapping);
+  const alerts = new AlertsService(new OutboxService());
+  const requests = new PullRequestsService(config, alerts);
+  const totals = new DayTotalsService();
+  const nightly = new NightlyService(prisma as any, connections, audit, reconcile, owners, mapping, requests, totals, queue, alerts, config);
+  const pull = new PullService(prisma as any, reconcile, requests, nightly);
+  const counters = new CountersService(prisma as any, requests, nightly, alerts);
+  const reads = new ReadsService(prisma as any, connections, reconcile, nightly, queue, mapping, requests, pull, counters);
+  const wake = new WakeService(prisma as any, { getClient: () => undefined } as any);
   const writeBack = new GroupWriteBackService(prisma as any, new CustomerGroupClient(config));
-  const scan = new ScanService(config, prisma as any, owners, queue, nightly, reads, writeBack);
-  const read = new ConsoleReadService(prisma as any, connections, mapping, owners);
-  const actions = new ConsoleActionsService(prisma as any, connections, mapping, queue, owners, audit, read, reads, scan);
-  const admin = new ConnectionsAdminService(prisma as any, connections, mapping, owners, audit);
-  const agent = new AgentService(prisma as any, queue, mapping, config, reads, writeBack);
+  const scan = new ScanService(config, prisma as any, owners, queue, nightly, reads, writeBack, alerts);
+  const read = new ConsoleReadService(prisma as any, connections, mapping, owners, queue);
+  const fixes = new NameFixesService(prisma as any, connections, queue, audit);
+  const actions = new ConsoleActionsService(prisma as any, connections, mapping, queue, owners, audit, read, scan);
+  const admin = new ConnectionsAdminService(prisma as any, connections, mapping, owners, audit, requests);
+  const agent = new AgentService(prisma as any, queue, mapping, config, reads, writeBack, reconcile, counters, requests, alerts, wake);
   const ownerCalls = new FakeOwnerCommands();
   const bringIns = new BringInService(prisma as any, connections, mapping, owners, queue, audit, ownerCalls as any);
-  const differences = new DifferencesService(prisma as any, queue, owners, audit, bringIns);
+  const differences = new DifferencesService(prisma as any, queue, owners, audit, bringIns, reconcile);
   const tally = new FakeTally();
   tally.company = defaultMapping(company).tallyCompany;
   tally.openingStock.set('Sugar 1kg', 10);
-  const w: World = { prisma, readers, tally, owners, queue, scan, read, actions, admin, agent, nightly, reads, differences, bringIns, ownerCalls, writeBack, now };
+  const w: World = { prisma, readers, tally, owners, queue, scan, read, actions, admin, agent, nightly, reads, differences, bringIns, ownerCalls, writeBack, pull, fixes, requests, now };
 
   // Paired yesterday's start; the agent talks to the fake Tally
   await admin.create(company, ADMIN as any, { clientId: AGENT.clientId, mode: 'SIMULATED', syncStart: ist(new Date(now.getTime() - DAY)) });
   await prisma.tallyMapping.update({ where: { companyId: company }, data: { units: [{ name: 'Kg', decimals: 3 }, { name: 'Nos', decimals: company === 'FS' ? 2 : 3 }], tenderBanks: { UPI: 'bank-1', BANK: 'bank-1', CARD: 'bank-1', CHEQUE: 'bank-1' } } });
-  // As if a first nightly check had already set the watermark: the regular read never starts from 0 (one case below does)
-  await prisma.tallyConnection.updateMany({ where: { companyId: company }, data: { readWatermark: BigInt(100) } });
   await hello(w, company);
+  // The names and voucher types asked for at pairing are answered with nothing in most cases: out of the way, so a case sees its own
+  // reads. The counters are heard first at what the fake Tally starts from
+  await prisma.tallyReadRequest.deleteMany({ where: { companyId: company } });
+  await prisma.tallyPullCursor.updateMany({ where: { companyId: company }, data: { state: 'IDLE', runId: null, lastAt: new Date() } });
+  await heard(w, company);
   return w;
 }
 
 function customer(id: string, name: string, at: Date, company = 'CTL', extra: Record<string, unknown> = {}) {
-  return { company_id: company, customer_id: id, code: id, name, tally_name: null, tally_group: 'LEKHA', tally_group_pending: null, channel: 'RETAIL', default_price_level: 'CASH_AND_CARRY', sister_company: null, gstin: null, state_code: '32', pincode: '695001', address: 'Trivandrum', credit_days: 15, at, key: 'LEKHA', ...extra };
+  return { company_id: company, customer_id: id, code: id, name, tally_name: null, tally_group: 'LEKHA', tally_group_pending: null, channel: 'RETAIL', default_price_level: 'CASH_AND_CARRY', sister_company: null, gstin: null, state_code: '32', pincode: '695001', address: 'Trivandrum', credit_days: 15, at, key: 'LEKHA', credit_cycle: null, ...extra };
 }
 function item(id: string, name: string, uom: string, gst: number, at: Date, company = 'CTL', extra: Record<string, unknown> = {}) {
   return { company_id: company, item_id: id, sku: id, name, tally_name: null, wm_tally_name: null, wm_link: null, brand: 'CHOICE', category: null, primary_uom: uom, uom_precision: 3, hsn_code: '1701', gst_rate: gst, at, ready: true, key: '', ...extra };
 }
 
+/** What the agent says of Tally's counters: the change number the fake Tally has got to. */
+async function heard(w: World, company = 'CTL') {
+  await w.agent.counters({ ...AGENT, companies: [company] }, { at: new Date().toISOString(), companies: [{ companyId: company, altVchId: w.tally.alter, altMstId: w.tally.masterAlter, open: true }] } as any);
+}
+
 async function hello(w: World, company = 'CTL', reachable = true) {
-  await w.agent.hello({ ...AGENT, companies: [company] }, { agentVersion: '1.0.0', tally: { product: 'FAKE', reachable, backup: false, companies: [{ name: defaultMapping(company).tallyCompany, guid: null, open: true }] } } as any);
+  await w.agent.hello({ ...AGENT, companies: [company] }, { agentVersion: '1.1.0', tally: { product: 'FAKE', reachable, backup: false, companies: [{ name: defaultMapping(company).tallyCompany, guid: null, open: true }] } } as any);
 }
 
 let saleNo = 5;
@@ -334,10 +248,10 @@ function addSale(w: World, opts: { at?: Date; qty?: number; price?: number; read
     company_id: company, doc_id: id, order_no: `SO-${n}`, doc_no: ready ? docNo : null, at: ready ? at : null, invoice_date: ready ? ist(at) : null, ready, cancelled: false, revoked_at: null,
     status: 'COMPLETED_COUNTER', released_at: at, channel: 'RETAIL', series_prefix: series, price_level: 'CASH_AND_CARRY', customer_id: opts.customer ?? 'cust-1', customer_name: 'Hotel Sea Pearl',
     customer_gstin: null, sister_company: null, place_of_supply: '32', is_inter_state: false, delivery_required: false, credit_amount: 0, subtotal: t.subtotal, cgst_amount: t.cgstAmount,
-    sgst_amount: t.sgstAmount, igst_amount: 0, extra_charges: 0, discount_amount: 0, round_off: t.roundOff, grand_total: t.grandTotal,
+    sgst_amount: t.sgstAmount, igst_amount: 0, extra_charges: 0, discount_amount: 0, round_off: t.roundOff, grand_total: t.grandTotal, due_date: null,
   });
   w.readers.add('v_tally_sales_lines', { company_id: company, doc_id: id, line_id: `${id}-1`, item_id: 'item-1', sku: 'item-1', item_name: 'Sugar 1kg', uom: 'Kg', hsn_code: '1701', godown_id: 'gdn-chk', requested_qty: qty, verified_qty: qty, unit_price: price, gst_rate: 5, taxable_amount: line.taxableAmount, cgst_amount: line.cgstAmount, sgst_amount: line.sgstAmount, igst_amount: 0, line_total: line.lineTotal });
-  if (ready) w.readers.add('v_tally_invoice_documents', { company_id: company, order_id: id, document_id: `doc-${id}`, doc_no: docNo, series_key: series, fy: '26-27', series_no: n, invoice_date: at, einvoice_status: 'NOT_APPLICABLE', irn: null, ack_no: null, ack_date: null, signed_qr: null, is_sandbox: false, cancelled_at: null, key: '||' });
+  if (ready) w.readers.add('v_tally_invoice_documents', { company_id: company, order_id: id, document_id: `doc-${id}`, doc_no: docNo, series_key: series, fy: '26-27', series_no: n, invoice_date: ist(at), invoiced_at: at, einvoice_status: 'NOT_APPLICABLE', irn: null, ack_no: null, ack_date: null, signed_qr: null, is_sandbox: false, cancelled_at: null, key: '||' });
   // What the sale did in the app: the stock left, and without a receipt the customer owes the total
   const stockRow = w.readers.views.get('v_tally_item_quantities')?.find((r) => r.item_id === 'item-1' && r.godown_id === 'gdn-chk');
   if (stockRow) stockRow.qty_physical = Math.round((stockRow.qty_physical - qty) * 1000) / 1000;
@@ -360,6 +274,9 @@ const xmlText = async (d: { chunks: AsyncGenerator<string> }) => {
   for await (const c of d.chunks) out += c;
   return out;
 };
+/** The same content whatever the order of its keys: jsonb keeps its own. */
+const canonical = (v: any): any => (Array.isArray(v) ? v.map(canonical) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])])) : v);
+const sameJson = (a: unknown, b: unknown) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 const jobsOf = (w: World, ref: string) => w.prisma.tallyJob.findMany({ where: { ref }, orderBy: { seq: 'asc' } }) as Promise<any[]>;
 const jobOf = async (w: World, ref: string) => (await jobsOf(w, ref)).filter((j) => j.state !== 'SUPERSEDED').pop() ?? (await jobsOf(w, ref)).pop();
 /** Due now: the backoff wait is skipped, as the demo's tests skip time. */
@@ -367,7 +284,7 @@ const skipBackoff = (w: World) => w.prisma.tallyJob.updateMany({ where: { nextAt
 
 /** One job all the way through the agent and the fake Tally. The job's final state, or null when nothing could go. */
 async function step(w: World, company = 'CTL'): Promise<string | null> {
-  const job: any = await w.agent.lease(AGENT, company, { companies: [company], waitSeconds: 0 }, '1.0.0');
+  const job: any = await w.agent.lease(AGENT, company, { companies: [company], waitSeconds: 0 }, '1.1.0');
   if (!job) return null;
   let cur = { attemptId: job.attemptId, step: job.step, request: job.request };
   for (let i = 0; i < 6; i++) {
@@ -397,6 +314,7 @@ function book(company = 'CTL', extra: Partial<Book> = {}): Book {
       ['gdn-wm', { company_id: company, godown_id: 'gdn-wm', code: 'WM', name: 'World Market', tally_posting: 'WM_ITEMS', is_active: true }],
     ]),
     banks: new Map([['bank-1', { company_id: company, bank_id: 'bank-1', name: 'HDFC 1234', tally_name: 'HDFC BANK', active: true }], ['bank-2', { company_id: company, bank_id: 'bank-2', name: 'SBI 2222', tally_name: 'SBI CURRENT', active: true }]]),
+    priceLevels: new Map(PRICE_LEVELS),
     heads: new Map([['head-1', { company_id: company, head_id: 'head-1', name: 'Tea and snacks', tally_name: 'STAFF WELFARE', group: null, active: true }]]),
     today: ist(new Date()),
     ...extra,
@@ -432,12 +350,121 @@ it('a counter receipt minted before its invoice waits, held, and is built when t
   // The release finishes: the invoice is stamped
   const row = w.readers.views.get('v_tally_sales')!.find((x) => x.doc_id === sale.id)!;
   Object.assign(row, { doc_no: 'CR-00099/26-27', at: new Date(w.now.getTime() - 30 * 60_000), invoice_date: ist(w.now), ready: true });
-  w.readers.add('v_tally_invoice_documents', { company_id: 'CTL', order_id: sale.id, document_id: 'd99', doc_no: 'CR-00099/26-27', series_key: 'CR', fy: '26-27', series_no: 99, invoice_date: row.at, is_sandbox: false, key: '||', irn: null });
+  w.readers.add('v_tally_invoice_documents', { company_id: 'CTL', order_id: sale.id, document_id: 'd99', doc_no: 'CR-00099/26-27', series_key: 'CR', fy: '26-27', series_no: 99, invoice_date: ist(row.at), invoiced_at: row.at, is_sandbox: false, key: '||', irn: null });
   await scanNow(w);
   const s = await jobOf(w, refOf('SALES', sale.id));
   const r2 = await jobOf(w, refOf('RECEIPT', sale.receiptId!));
   expect(s && r2.payloadXml.includes('CR-00099/26-27') && r2.dependsOn.includes(s.id), 'receipt rebuilt with its bill and waits for the sale');
   expect(r2.state === 'HELD' && /Waits for CR-00099/.test(r2.heldReason ?? ''), 'held behind its invoice');
+});
+
+it('D-N10: a sale cancelled before its CREATE left is withdrawn: no cancel is made, nothing is leased, and its receipt waits for a person', async () => {
+  const w = await world();
+  const sale = addSale(w);
+  await scanNow(w);
+  expect((await jobOf(w, refOf('SALES', sale.id)))?.state === 'QUEUED', 'queued');
+  Object.assign(w.readers.views.get('v_tally_sales')!.find((x) => x.doc_id === sale.id)!, { cancelled: true });
+  await scanNow(w);
+  const jobs = await jobsOf(w, refOf('SALES', sale.id));
+  expect(jobs.length === 1 && jobs[0].state === 'WITHDRAWN', `withdrawn, no cancel made (${jobs.map((j) => `${j.action}:${j.state}`).join()})`);
+  const r = await jobOf(w, refOf('RECEIPT', sale.receiptId!));
+  expect(r?.state === 'HELD' && /cancelled before it reached Tally/.test(r.heldReason ?? ''), `its receipt waits for a person (${r?.heldReason})`);
+  await scanNow(w);
+  expect((await jobsOf(w, refOf('SALES', sale.id))).length === 1, 'nothing more on the next round');
+  const leased: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0');
+  expect(!leased || leased.kind !== 'SALES', 'the withdrawn sale is never leased');
+});
+
+it('D-N10: a CREATE whose reply was lost is looked up first; not in Tally and cancelled meanwhile, it and its cancel are withdrawn', async () => {
+  const w = await world();
+  const sale = addSale(w, { receipt: false });
+  await scanNow(w);
+  const job: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0');
+  expect(job?.kind === 'SALES' && job.step === 'IMPORT', 'leased to be sent');
+  // The agent goes quiet before it reports: the import may or may not have reached Tally (it did not: the fake Tally was never asked)
+  await w.queue.expireLeases(w.prisma as any, new Date(Date.now() + 10 * 60_000));
+  await skipBackoff(w);
+  Object.assign(w.readers.views.get('v_tally_sales')!.find((x) => x.doc_id === sale.id)!, { cancelled: true });
+  await scanNow(w);
+  const before = await jobsOf(w, refOf('SALES', sale.id));
+  expect(before.map((j) => `${j.action}:${j.state}`).join() === 'CREATE:QUEUED,CANCEL:HELD', `not withdrawn blind: a cancel waits behind it (${before.map((j) => `${j.action}:${j.state}`).join()})`);
+  expect((await step(w)) === 'WITHDRAWN', 'looked up, not there: withdrawn');
+  const after = await jobsOf(w, refOf('SALES', sale.id));
+  expect(after.every((j) => j.state === 'WITHDRAWN') && w.tally.vouchers.length === 0, `both withdrawn, nothing in Tally (${after.map((j) => `${j.action}:${j.state}`).join()})`);
+});
+
+it('D-N5: an owner event queues its document at once, by the round’s own steps, once; the console measures from the document’s time', async () => {
+  const w = await world();
+  const sale = addSale(w, { receipt: false });
+  expect((await w.scan.queueNow('CTL', 'SALES', [sale.id, sale.id])) === 1, 'made from the event, no round');
+  expect((await w.scan.queueNow('CTL', 'SALES', [sale.id])) === 0 && (await jobsOf(w, refOf('SALES', sale.id))).length === 1, 'a repeat makes nothing');
+  expect((await w.scan.queueNow('FS', 'SALES', [sale.id])) === 0 && (await w.scan.queueNow('CTL', 'SALES', ['no-such'])) === 0, 'another company, or no such document: nothing');
+  const calls: [string, string, string[]][] = [];
+  const events = new TallyEventsConsumer({ get: (_k: string, d?: string) => d } as any, {} as any, { queueNow: async (c: string, k: string, ids: string[]) => calls.push([c, k, ids]) } as any, w.prisma as any);
+  const msg = (eventType: string, value: object) => events.onMessage({ message: { value: Buffer.from(JSON.stringify(value)), headers: { eventType: Buffer.from(eventType) } } as any });
+  await msg('choice.customer.receipt_minted', { receiptId: 'r1', companyId: 'CTL' });
+  await msg('choice.customer.receipt_minted', { receiptId: 'r1', companyId: 'CTL' });
+  await msg('choice.order.placed', { orderId: 'x', companyId: 'CTL' });
+  await events.flush();
+  expect(calls.length === 1 && calls[0].join('|') === 'CTL|RECEIPT|r1', `gathered once, other events ignored (${JSON.stringify(calls)})`);
+  await msg('choice.order.counter_completed', { orderId: 'so-x' });
+  await events.flush();
+  expect(calls.length === 2 && calls[1].join('|') === 'CTL|SALES|so-x', 'no company named: each paired company is asked');
+  expect((await step(w)) === 'SYNCED', 'sent and read back');
+  const job = await jobOf(w, refOf('SALES', sale.id));
+  await w.prisma.tallyJob.update({ where: { id: job.id }, data: { syncedAt: new Date(job.docAt.getTime() + 4000) } });
+  const t: any = (await w.read.console('CTL')).timeToTally;
+  expect(t.of === 1 && t.medianMs === 4000 && t.p95Ms === 4000 && t.withinTenSeconds === 1, `from the document’s own time (${JSON.stringify(t)})`);
+});
+
+it('D-N1: a receipt goes with its RCT number and is read back by it; a number Tally already holds is refused as a duplicate, never renumbered', async () => {
+  const w = await world();
+  const a = addSale(w, { no: 41 });
+  await scanNow(w);
+  const states = [await step(w), await step(w)];
+  const r = await jobOf(w, refOf('RECEIPT', a.receiptId!));
+  const inTally = w.tally.vouchers.find((v) => v.remoteId === a.receiptId);
+  expect(r.state === 'SYNCED' && r.voucherNo === 'RCT-41' && inTally?.number === 'RCT-41', `in Tally under its own number, read back (${states.join()} ${r.state})`);
+  const b = addSale(w, { no: 42 });
+  w.tally.direct('Receipt', ist(w.now), 'RCT-42', [['Hotel Sea Pearl', 100, true], ['CASH IN HAND - OFFICE', -100, false]]);
+  await scanNow(w);
+  await step(w);
+  await step(w);
+  const r2 = await jobOf(w, refOf('RECEIPT', b.receiptId!));
+  expect(r2.state === 'DLQ' && r2.errorCode === 'DUPLICATE_NUMBER' && w.tally.vouchers.filter((v) => v.number === 'RCT-42').length === 1, `refused as a duplicate, nothing doubled (${r2.state} ${r2.errorCode})`);
+});
+
+it('a credit note is in the CN series only on this company’s own prefix; a Tally number (TCN-90000) is in none', async () => {
+  const own = V.seriesOfDocNo('CREDIT_NOTE', 'CTL/CN-281/26-27', 'CTL');
+  expect(own.seriesKey === 'CN' && own.seriesNo === 281 && own.seriesFy === '26-27', 'its own prefix: CN 281');
+  expect(V.seriesOfDocNo('CREDIT_NOTE', 'TCN-90000/26-27', 'CTL').seriesKey === null && V.seriesOfDocNo('CREDIT_NOTE', 'FS/CN-5/26-27', 'CTL').seriesKey === null, 'Tally’s own type, or the other company’s prefix: no series');
+  const b = book();
+  const note = creditNote(b, { qty: 2 });
+  const tallys = V.creditNoteVoucher(b, { ...note, h: { ...note.h, doc_no: 'TCN-90000/26-27', series_no: 90000 } });
+  expect(tallys.seriesKey === null && tallys.seriesNo === null, 'built: the view’s series_no alone does not put it in the series');
+  expect(V.creditNoteVoucher(b, note).seriesKey === 'CN', 'the app’s own note still is');
+});
+
+it('D-N5: the owners’ events name their documents; another event, or one naming none, is nothing', async () => {
+  expect(sameJson(documentsOf('choice.customer.receipt_minted', { receiptId: 'r1', companyId: 'CTL' }), { companyId: 'CTL', docs: [{ kind: 'RECEIPT', id: 'r1' }] }), 'a receipt');
+  const minted = documentsOf('choice.compliance.document_minted', { companyId: 'FS', payload: { orderId: 'so-9', creditNoteId: null } });
+  expect(minted?.companyId === 'FS' && minted.docs.length === 1 && minted.docs[0].kind === 'SALES' && minted.docs[0].id === 'so-9', 'compliance’s envelope: its payload');
+  const trip = documentsOf('choice.logistics.trip_released', { tripId: 't', orders: [{ orderId: 'a' }, { orderId: 'b' }] });
+  expect(trip?.companyId === null && trip.docs.map((d) => d.id).join() === 'a,b', 'a trip names its invoices, not its company');
+  expect(documentsOf('choice.order.placed', { orderId: 'x' }) === null && documentsOf('choice.customer.receipt_minted', {}) === null, 'nothing else');
+});
+
+it('D-N7: an entry typed in a type of Tally’s own is brought in by what its parent is; a sale needs one of the app’s sales types', async () => {
+  const m = defaultMapping('CTL');
+  const parents: Record<string, string> = { 'ctl receipt': 'Receipt', 'ctl cash sale': m.voucherTypes.salesRetail, 'ctl sale': 'Sales', 'loop a': 'Loop B', 'loop b': 'Loop A' };
+  const look = { voucherTypeParent: async (n: string) => parents[n.toLowerCase()] ?? null };
+  expect((await kindOf('CTL Receipt', m, look))?.kind === 'RECEIPT', 'its own receipt type, under Receipt');
+  const retail = await kindOf('CTL Cash Sale', m, look);
+  expect(retail?.kind === 'SALES' && retail.channel === 'RETAIL', 'under the app’s retail type: a retail sale');
+  expect((await kindOf('Loop A', m, look)) === null && (await kindOf('Journal', m, look)) === null, 'a loop, or a type of no kind: nothing');
+  expect((await kindOf(m.voucherTypes.receipt.toUpperCase(), m, {}))?.kind === 'RECEIPT', 'the app’s own type, whatever its case');
+  const refused = await planBringIn({ voucherType: 'CTL Sale', number: 'X-1', party: 'P', ledgers: [], stock: [] } as any, 1, m, look as any).then(() => null, (e) => e);
+  expect(refused instanceof BringInRefused && /cannot tell whether the sale is institutional, retail or Lulu/.test(refused.message), 'under plain Sales: refused in words, the channel unknown');
 });
 
 it('masters go first, and a voucher waits for its new master', async () => {
@@ -449,9 +476,9 @@ it('masters go first, and a voucher waits for its new master', async () => {
   await scanNow(w);
   const m = await jobOf(w, refOf('LEDGER_SUPPLIER', 'sup-new'));
   expect(m?.lane === 'MASTER' && m.action === 'CREATE', 'new supplier queued as a master');
-  const first: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0');
-  expect(first?.kind === 'LEDGER_SUPPLIER' && first.request.kind === 'IMPORT_MASTERS', 'the master is leased first');
-  const again: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0');
+  const first: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0');
+  expect(first?.kind === 'LEDGER_SUPPLIER' && first.step === 'LOOKUP' && first.request.kind === 'EXPORT_MASTER_BY_NAME', 'the master is leased first, and looked up before it is made');
+  const again: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0');
   expect(again?.jobId === first.jobId, 'asking again returns the job already held, never a second one');
 });
 
@@ -491,6 +518,41 @@ it('an older queued alteration is superseded by a newer one; a CREATE never is; 
   const refs = await jobsOf(w, refOf('SALES', sale.id));
   expect(refs.map((j) => j.action).join() === 'CREATE,ALTER' && refs[0].state !== 'SUPERSEDED' && refs[1].dependsOn.includes(refs[0].id), 'ALTER waits behind its CREATE');
   expect(refs[1].payloadXml.includes('<EWAYBILLDETAILS.LIST>') && refs[1].payloadXml.includes('ACTION="Alter"'), 'the alteration carries the e-Way Bill');
+});
+
+it('S2: a terms change moves the ledger key and queues its ALTER, which stays queued; terms changed back before it is sent are dropped', async () => {
+  const w = await world();
+  const ref = refOf('LEDGER_CUSTOMER', 'cust-1');
+  const c = w.readers.views.get('v_tally_customers')![0];
+  w.tally.holdMaster('LEDGER', 'Hotel Sea Pearl', { PARENT: 'LEKHA' });
+  // customer-receivables' key adds the credit days and the cycle (S2 build contract section 2); its exact form is the owner's
+  const cycle = { kind: 'MONTHLY', payDay: 5 };
+  const cycleKey = `LEKHA|15|${JSON.stringify(cycle)}`;
+  Object.assign(c, { credit_cycle: cycle, key: cycleKey });
+  await scanNow(w);
+  const alter = await jobOf(w, ref);
+  expect(alter?.action === 'ALTER' && alter.state === 'QUEUED' && alter.payloadXml.includes('ACTION="Alter"'), 'a terms change queues the ledger ALTER, still queued after the round (no group move pending)');
+  expect(alter && !alter.payloadXml.includes('BILLCREDITPERIOD') && alter.payloadXml.includes('<PARENT>LEKHA</PARENT>'), 'the cycle customer’s ALTER sends no default credit period, in the same group');
+  await scanNow(w);
+  expect((await jobsOf(w, ref)).length === 1, 'nothing more while the key stays');
+  await drain(w);
+  expect((await jobOf(w, ref)).state === 'SYNCED', 'the ALTER reaches Tally');
+  // Back to Days, 21: a second ALTER, with the days
+  Object.assign(c, { credit_cycle: null, credit_days: 21, key: 'LEKHA|21|' });
+  await scanNow(w);
+  const days = await jobOf(w, ref);
+  expect(days.action === 'ALTER' && days.state === 'QUEUED' && days.payloadXml.includes('<BILLCREDITPERIOD>21 Days</BILLCREDITPERIOD>'), 'a Days change queues an ALTER with the new days');
+  // Changed again before it was sent: the waiting one goes, and the next round queues the newest
+  Object.assign(c, { credit_days: 30, key: 'LEKHA|30|' });
+  await scanNow(w);
+  await scanNow(w);
+  const again = (await jobsOf(w, ref)).map((j) => `${j.state}:${/BILLCREDITPERIOD>(\d+)/.exec(j.payloadXml)?.[1] ?? '-'}`);
+  expect(again.join() === 'SYNCED:-,SUPERSEDED:21,QUEUED:30', `changed again before it was sent: the newest terms are queued (${again.join()})`);
+  // Changed back to what Tally holds before it was sent: dropped, and no alteration follows
+  Object.assign(c, { credit_cycle: cycle, credit_days: 15, key: cycleKey });
+  await scanNow(w);
+  await scanNow(w);
+  expect((await jobsOf(w, ref)).map((j) => j.state).join() === 'SYNCED,SUPERSEDED,SUPERSEDED', 'terms changed back before they were sent: dropped, nothing re-queued');
 });
 
 // ---------------------------------------------------------------------------
@@ -550,7 +612,7 @@ it('unknown ledger: once Tally’s names are known, Fix mapping takes only a nam
   // Tally's master list as read, like a real one: the voucher's own ledgers, and the party under the name it was renamed to.
   // Pre-flight checks every name a job uses against a known list, so a list holding the party alone would hold back the rest
   const system = ['GST SALES', 'CGST', 'SGST', 'IGST', 'ROUNDED OFF', 'Trade Discount', 'CARRIAGE OUTWARDS'];
-  await w.prisma.tallyMasterName.createMany({ data: [...system, 'Hotel Sea Pearl (RENAMED)'].map((name) => ({ companyId: 'CTL', type: 'LEDGER', name, uploadId: 'u', seenAt: new Date() })) });
+  await w.prisma.tallyMasterName.createMany({ data: [...system, 'Hotel Sea Pearl (RENAMED)'].map((name) => ({ companyId: 'CTL', type: 'LEDGER', name, runId: 'u', seenAt: new Date() })) });
   await throws(() => w.actions.fix('CTL', ADMIN as any, j.id, 'Some other name'), 'NOT_IN_TALLY', 'a name Tally does not hold');
   await throws(() => w.actions.fix('CTL', ADMIN as any, j.id, ' '), 'NAME_REQUIRED', 'an empty name');
   const res = await w.actions.fix('CTL', ADMIN as any, j.id, 'Hotel Sea Pearl (RENAMED)');
@@ -585,7 +647,6 @@ it('unknown ledger before Tally’s list is read: the rename is taken at once an
   expect(checked.state === 'DLQ' && checked.errorCode === 'NO_TALLY_NAME' && checked.payloadXml === '', 'the job goes to a person before it reaches Tally');
   // A rename the list does hold is confirmed as RENAMED
   await w.prisma.tallyNameOverride.create({ data: { companyId: 'CTL', subjectKind: 'LEDGER_NAME', subjectId: 'Old Name', tallyName: 'Hotel Sea Pearl (RENAMED)', source: UNCHECKED_RENAME, createdBy: 'usr-arun' } });
-  await w.reads.requestMasters(w.prisma as any, 'CTL');
   await serveReads(w, 'CTL', { masters: true });
   expect((await w.prisma.tallyNameOverride.findFirst({ where: { subjectId: 'Old Name' } }) as any)?.source === 'RENAMED', 'confirmed at the next read');
 });
@@ -651,7 +712,7 @@ it('a lost reply: the next send looks up by ERP reference and does not post agai
   const j = await jobOf(w, refOf('SALES', sale.id));
   expect(j.state === 'QUEUED' && j.outcomeUnknown && w.tally.vouchers.length === 1, 'saved in Tally, outcome unknown');
   await skipBackoff(w);
-  const leased: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0');
+  const leased: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0');
   expect(leased?.step === 'LOOKUP' && leased.request.kind === 'EXPORT_VOUCHER_BY_REMOTEID', 'the next step is a lookup');
   let cur = { attemptId: leased.attemptId, step: leased.step, request: leased.request };
   for (let i = 0; i < 4 && cur; i++) {
@@ -668,7 +729,7 @@ it('the same attempt reported twice gets the same answer and changes nothing; an
   const w = await world();
   addSale(w, { receipt: false });
   await scanNow(w);
-  const leased: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0');
+  const leased: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0');
   const body = { attemptId: leased.attemptId, step: leased.step, ...w.tally.answer(leased.step, leased.request) };
   const first: any = await w.agent.result(AGENT, 'CTL', leased.jobId, body);
   const again: any = await w.agent.result(AGENT, 'CTL', leased.jobId, body);
@@ -693,7 +754,7 @@ function salesDoc(b: Book, extra: Record<string, any> = {}, lines = [{ qty: 2, p
   const la = lines.map((l) => lineAmounts(l.qty, l.price, l.gst, false));
   const t = orderTotals(la, extra.extra_charges ?? 0, extra.discount_amount ?? 0);
   return {
-    h: { company_id: b.companyId, doc_id: 'so-1', order_no: 'SO-1', doc_no: 'CR-00005/26-27', at, invoice_date: ist(at), ready: true, cancelled: false, revoked_at: null, status: 'COMPLETED_COUNTER', released_at: at, channel: 'RETAIL', series_prefix: 'CR', price_level: 'CASH_AND_CARRY', customer_id: 'cust-1', customer_name: 'Hotel Sea Pearl', customer_gstin: null, sister_company: null, place_of_supply: '32', is_inter_state: false, delivery_required: false, credit_amount: 0, subtotal: t.subtotal, cgst_amount: t.cgstAmount, sgst_amount: t.sgstAmount, igst_amount: 0, extra_charges: t.extraCharges, discount_amount: t.discountAmount, round_off: t.roundOff, grand_total: t.grandTotal, ...extra },
+    h: { company_id: b.companyId, doc_id: 'so-1', order_no: 'SO-1', doc_no: 'CR-00005/26-27', at, invoice_date: ist(at), ready: true, cancelled: false, revoked_at: null, status: 'COMPLETED_COUNTER', released_at: at, channel: 'RETAIL', series_prefix: 'CR', price_level: 'CASH_AND_CARRY', customer_id: 'cust-1', customer_name: 'Hotel Sea Pearl', customer_gstin: null, sister_company: null, place_of_supply: '32', is_inter_state: false, delivery_required: false, credit_amount: 0, subtotal: t.subtotal, cgst_amount: t.cgstAmount, sgst_amount: t.sgstAmount, igst_amount: 0, extra_charges: t.extraCharges, discount_amount: t.discountAmount, round_off: t.roundOff, grand_total: t.grandTotal, due_date: null, ...extra },
     lines: lines.map((l, k) => ({ company_id: b.companyId, doc_id: 'so-1', line_id: `l${k}`, item_id: l.item, sku: null, item_name: null, uom: null, hsn_code: null, godown_id: l.godown, requested_qty: l.qty, verified_qty: l.qty, unit_price: l.price, gst_rate: l.gst, taxable_amount: la[k].taxableAmount, cgst_amount: la[k].cgstAmount, sgst_amount: la[k].sgstAmount, igst_amount: 0, line_total: la[k].lineTotal })),
     document: null, eway: null,
   } as any;
@@ -709,12 +770,76 @@ function creditNote(b: Book, opts: { qty?: number | null; value?: number; alloca
   } as any;
 }
 
+/** A sale at each seeded level, as it was sent before the levels were data (25 Nov 2026): SHA-256 of the voucher. */
+const BEFORE: Record<string, string> = {
+  INSTITUTIONAL: '4980fced19c61dc6657c529aa5348007d91003969f66b07ca57519d412903947',
+  CASH_AND_CARRY: '15e4cdcd62028c2fa2ee7325fa11401d4469e5f0593b0c3bfe834441444912c3',
+  RETAIL: '15e4cdcd62028c2fa2ee7325fa11401d4469e5f0593b0c3bfe834441444912c3',
+  LULU: 'b957ab367327fec8842d3c81c85a31a5a302b7f617571293e29725a5021d444c',
+  MRP: '15e4cdcd62028c2fa2ee7325fa11401d4469e5f0593b0c3bfe834441444912c3',
+  CREDIT_NOTE: '0b8b95b88d69497ad88daa73de272b6440f19d755ef75a9525da8e32f004331b',
+  PURCHASE: '315a6dc133279f83b3e337022009870a455ada8da67f1a3c92872e9b768615a7',
+};
+
+it('price levels are data: a sale at each seeded level is byte for byte what it was; a new level carries its own text, else its code', async () => {
+  const b = book();
+  const day = new Date('2026-11-20T06:00:00.000Z');
+  const sale = (level: string | null, extra: Record<string, unknown> = {}) => V.salesVoucher(b, salesDoc(b, { price_level: level, at: day, released_at: day, invoice_date: '2026-11-20', ...(level === 'LULU' ? { channel: 'LULU', doc_no: 'CLU-00005/26-27', series_prefix: 'CLU' } : {}), ...extra })).xml;
+  for (const [code] of PRICE_LEVELS) expect(createHash('sha256').update(sale(code)).digest('hex') === BEFORE[code], `${code}: ${createHash('sha256').update(sale(code)).digest('hex')}`);
+  b.priceLevels.set('LEVEL_X', 'Level X & Co').set('LEVEL_Y', null);
+  const carries = (xml: string) => /INDEX="6089"><UDF:[^>]*>([^<]*)</.exec(xml)?.[1];
+  expect(carries(sale('LEVEL_X')) === 'Level X &amp; Co' && carries(sale('LEVEL_Y')) === 'LEVEL_Y', 'its text, else its code');
+  expect(carries(sale('INSTITUTIONAL', { channel: 'LULU' })) === 'INSTITUTIONAL', 'the level decides, not the channel');
+  b.customers.get('cust-1')!.default_price_level = 'LEVEL_X';
+  expect(carries(sale(null)) === 'Level X &amp; Co', 'no level on the bill: the level in effect for the customer');
+});
+
+it('two-decimal rates on a credit note and a supplier bill go byte for byte as before; the amounts are the document’s own', async () => {
+  const b = book();
+  const day = new Date('2026-11-20T06:00:00.000Z');
+  const sum = (xml: string) => createHash('sha256').update(xml).digest('hex');
+  const cn = creditNote(b, { qty: 2 });
+  Object.assign(cn.h, { at: day });
+  const pb = bill(b, [{ qty: 10, rate: 33.33 }], [{ line: 0, godown: 'gdn-chk', qty: 4, t: 0 }, { line: 0, godown: 'gdn-wm', qty: 6, t: 1000 }]);
+  Object.assign(pb.h, { at: day, bill_date: '2026-11-20' });
+  for (const [k, xml] of [['CREDIT_NOTE', V.creditNoteVoucher(b, cn).xml], ['PURCHASE', V.purchaseVoucher(b, pb).xml]] as const) expect(sum(xml) === BEFORE[k], `${k}: ${sum(xml)}`);
+  // 3 x 33.3335 is 100.0005: the document stored 100.01 (its last part of a return took what was left)
+  const rest = creditNote(b, { qty: 3 });
+  const t = orderTotals([{ taxableAmount: 100.01, cgstAmount: 2.5, sgstAmount: 2.5, igstAmount: 0, lineTotal: 105.01 }]);
+  Object.assign(rest.lines[0], { rate: 33.3335, taxable_amount: 100.01, cgst_amount: 2.5, sgst_amount: 2.5, line_total: 105.01 });
+  Object.assign(rest.h, { subtotal: t.subtotal, cgst_amount: 2.5, sgst_amount: 2.5, round_off: t.roundOff, total: t.grandTotal, on_account: t.grandTotal });
+  const xml = V.creditNoteVoucher(b, rest).xml;
+  expect(xml.includes('<RATE>33.3335/Kg</RATE><AMOUNT>-100.01</AMOUNT>') && balanced(xml), 'its own amount, balanced');
+  expect(V.purchaseVoucher(b, bill(b, [{ qty: 3, rate: 33.3333 }], [])).xml.includes('<RATE>33.3333/Kg</RATE>'), 'a supplier bill’s rate has four');
+  const own = bill(b, [{ qty: 3, rate: 33.33 }], []);
+  Object.assign(own.lines[0], { taxable_amount: 100, cgst_amount: 2.5, sgst_amount: 2.5, line_total: 105 });
+  Object.assign(own.h, { subtotal: 100, cgst_amount: 2.5, sgst_amount: 2.5, round_off: 0, grand_total: 105 });
+  expect(V.purchaseVoucher(b, own).xml.includes('<AMOUNT>-100.00</AMOUNT>'), 'a supplier’s own rounding stops nothing');
+});
+
+it('a selling rate has up to four decimals, its amount two; quantity and amount decide whether it is the same, and the rate is shown; bring-in keeps the rate Tally gives', async () => {
+  const b = book();
+  // 3 x 33.3333 = 99.9999, rounded 100.00
+  const xml = V.salesVoucher(b, salesDoc(b, {}, [{ qty: 3, price: 33.3333, gst: 5, item: 'item-1', godown: 'gdn-chk' }])).xml;
+  expect(xml.includes('<RATE>33.3333/Kg</RATE><AMOUNT>100.00</AMOUNT>'), 'four decimals, and the amount');
+  const note = V.creditNoteVoucher(b, { ...creditNote(b, { qty: 2 }) }).xml;
+  expect(note.includes('<RATE>52.50/Kg</RATE>'), 'two decimals stay two');
+  const sent = parseVoucher(xml);
+  const read = (rate: string, amount?: string) => parseVoucher(xml.replace('33.3333/Kg', rate).split('<AMOUNT>100.00<').join(`<AMOUNT>${amount ?? '100.00'}<`));
+  expect(sameVoucher(sent, read('33.33/Kg')) && sameVoucher(sent, read('3.30/Nos')), 'whatever Tally gives back of the rate');
+  expect(plainLines(sent).some((l) => /at 33\.3333$/.test(l.detail ?? '')) && plainLines(read('33.33/Kg')).some((l) => /at 33\.33$/.test(l.detail ?? '')), 'both sides show it');
+  expect(sameVoucher(sent, read('33.3333/Kg', '99.99')) === false, 'the amount is exact');
+  const look: any = { customer: async () => ({ id: 'cust-1' }), item: async () => ({ itemId: 'item-1', godownId: 'gdn-chk', name: 'Sugar 1kg' }) };
+  const plan = await planBringIn(sent, 1, b.mapping, look);
+  expect((plan.steps[0].body as any).lines[0].rate === 33.3333, 'brought in at the rate Tally gives');
+});
+
 it('every document produces balanced XML in its voucher type', async () => {
   const b = book();
   const sale = V.salesVoucher(b, salesDoc(b));
   expect(sale.voucherType === 'Sales (R) Retail' && balanced(sale.xml), 'sales');
-  const receipt = V.receiptVoucher(b, { h: { company_id: 'CTL', doc_id: 'r1', doc_no: 'RCT-1', customer_id: 'cust-1', order_id: 'so-1', context: 'COUNTER', total: 110, at, ready: true, key: '' }, allocations: [], tenders: [{ doc_id: 'r1', component_id: 'c', mode: 'CASH', amount: 60, reference: null, bank_name: null, cheque_date: null }, { doc_id: 'r1', component_id: 'd', mode: 'CHEQUE', amount: 50, reference: '000123', bank_name: 'Federal Bank', cheque_date: at }], order: salesDoc(b).h });
-  expect(receipt.voucherType === 'Receipt' && balanced(receipt.xml) && !receipt.xml.includes('<VOUCHERNUMBER>'), 'receipt, numbered by Tally');
+  const receipt = V.receiptVoucher(b, { h: { company_id: 'CTL', doc_id: 'r1', doc_no: 'RCT-1', customer_id: 'cust-1', order_id: 'so-1', context: 'COUNTER', total: 110, at, ready: true, key: '' }, allocations: [], tenders: [{ doc_id: 'r1', component_id: 'c', mode: 'CASH', amount: 60, reference: null, bank_name: null, cheque_date: null }, { doc_id: 'r1', component_id: 'd', mode: 'CHEQUE', amount: 50, reference: '000123', bank_name: 'Federal Bank', cheque_date: ist(at) }], order: salesDoc(b).h });
+  expect(receipt.voucherType === 'Receipt' && balanced(receipt.xml) && receipt.xml.includes('<VOUCHERNUMBER>RCT-1</VOUCHERNUMBER>'), 'receipt, with the app’s RCT number (D-N1)');
   const petty = V.pettyVoucher(b, { company_id: 'CTL', doc_id: 'p1', doc_no: 'PCV-1', head_id: 'head-1', paid_to: 'Tea stall', amount: 120, status: 'PAID', at, ready: true, cancelled: false, key: '' });
   expect(petty.voucherType === 'Payment' && balanced(petty.xml) && petty.xml.includes('STAFF WELFARE'), 'petty cash');
   const md = V.cashToMdVoucher(b, { company_id: 'CTL', doc_id: 'm1', doc_no: 'CMD-1', amount: 500, note: null, debit_ledger: 'CASH TAKEN BY MD', credit_ledger: 'CASH IN HAND - OFFICE', at, ready: true, cancelled: false, key: '' });
@@ -805,6 +930,52 @@ it('every line keeps Tally’s roles and signs; receipts settle by Agst Ref; sup
   expect(pay.ledgers.find((l) => l.party && l.ledger === 'Kerala Traders')!.bills[0].name === 'KT/889', 'Agst Ref by the supplier’s bill number');
 });
 
+// S2: the bill's own due date on the sale; no default credit period on a cycle customer's ledger
+const creditPeriod = (xml: string) => {
+  const v = parseXml(xml);
+  const party = LEDGER_LISTS.flatMap((x) => filled(v, x)).find((l) => val(l, 'ISPARTYLEDGER') === 'Yes')!;
+  return { bill: val(kids(party, 'BILLALLOCATIONS.LIST')[0], 'BILLCREDITPERIOD') || null, due: val(v, 'BASICDUEDATEOFPYMT') || null };
+};
+
+it('S2: a sale’s credit period is its own due date less the invoice date, whatever the customer’s terms are now', async () => {
+  // A monthly-cycle customer (pay day 5) still holding 15 credit days: the bill of 22 Nov is due 5 Dec, 13 days
+  const monthly = book();
+  Object.assign(monthly.customers.get('cust-1')!, { credit_cycle: { kind: 'MONTHLY', payDay: 5 }, credit_days: 15 });
+  const m = V.salesVoucher(monthly, salesDoc(monthly, { invoice_date: '2026-11-22', credit_amount: 110.25, due_date: '2026-12-05' }));
+  const mp = creditPeriod(m.xml);
+  expect(mp.bill === '13 Days' && mp.due === '13 Days' && balanced(m.xml), `monthly cycle: 13 Days from the due date, not the 15 credit days (${mp.bill}, ${mp.due})`);
+  // A 21-day bill of a customer now on 30 days keeps its own 21
+  const days = book();
+  Object.assign(days.customers.get('cust-1')!, { credit_days: 30 });
+  const d = creditPeriod(V.salesVoucher(days, salesDoc(days, { invoice_date: '2026-11-22', credit_amount: 110.25, due_date: '2026-12-13' })).xml);
+  expect(d.bill === '21 Days' && d.due === '21 Days', `21-day bill: 21 Days, the bill’s own (${d.bill}, ${d.due})`);
+  const yearEnd = creditPeriod(V.salesVoucher(days, salesDoc(days, { invoice_date: '2026-12-20', credit_amount: 110.25, due_date: '2027-01-05' })).xml);
+  expect(yearEnd.bill === '16 Days', 'counted in whole dates across a month and a year end');
+  // When a credit period is sent at all is as before: on account or on a delivery
+  expect(creditPeriod(V.salesVoucher(days, salesDoc(days, { invoice_date: '2026-11-22', delivery_required: true, due_date: '2026-12-13' })).xml).bill === '21 Days', 'a delivery bill carries it');
+  const paid = creditPeriod(V.salesVoucher(days, salesDoc(days, { invoice_date: '2026-11-22', due_date: '2026-12-13' })).xml);
+  expect(!paid.bill && !paid.due, 'a counter bill paid in full carries none');
+  const noDue = creditPeriod(V.salesVoucher(days, salesDoc(days, { invoice_date: '2026-11-22', credit_amount: 110.25, due_date: null })).xml);
+  expect(!noDue.bill && !noDue.due, 'on account with no due date: none, never the customer’s current days');
+  const sameDay = creditPeriod(V.salesVoucher(days, salesDoc(days, { invoice_date: '2026-11-22', credit_amount: 110.25, due_date: '2026-11-22' })).xml);
+  expect(!sameDay.bill && !sameDay.due, 'due on its own bill date: no credit period');
+});
+
+it('S2: a cycle customer’s ledger has no default credit period; a Days customer’s keeps its days', async () => {
+  const b = book();
+  const cust = b.customers.get('cust-1')!;
+  const daysXml = V.customerMaster(b, cust).xml;
+  expect(daysXml.includes('<BILLCREDITPERIOD>15 Days</BILLCREDITPERIOD>') && daysXml.includes('<ISBILLWISEON>Yes</ISBILLWISEON>'), 'Days customer: its 15 days');
+  const cycle = { ...cust, credit_cycle: { kind: 'WEEKLY', periodEndDay: 6, payDay: 2 } };
+  const created = V.customerMaster(b, cycle, 'CREATE').xml;
+  expect(!created.includes('BILLCREDITPERIOD') && created.includes('<ISBILLWISEON>Yes</ISBILLWISEON>') && created.includes('ACTION="Create"'), 'cycle customer CREATE: no credit period, still bill by bill');
+  // S2-7: moved to a cycle, the alteration clears the period Tally still holds; switched off, it is left out as before
+  const altered = V.customerMaster(b, cycle, 'ALTER').xml;
+  expect(altered.includes('<BILLCREDITPERIOD></BILLCREDITPERIOD>') && altered.includes('<ISBILLWISEON>Yes</ISBILLWISEON>') && altered.includes('ACTION="Alter"'), 'cycle customer ALTER: the period cleared');
+  expect(!V.customerMaster({ ...b, clearCreditPeriod: false }, cycle, 'ALTER').xml.includes('BILLCREDITPERIOD'), 'TALLY_CLEAR_CREDIT_PERIOD=false: left out');
+  expect(V.supplierMaster(b, { ...b.suppliers.get('sup-1')!, payment_terms_days: null }, 'ALTER').xml.includes('<BILLCREDITPERIOD></BILLCREDITPERIOD>'), 'a supplier whose terms were taken off: cleared too');
+});
+
 // ---------------------------------------------------------------------------
 // Two companies
 // ---------------------------------------------------------------------------
@@ -873,8 +1044,8 @@ it('search finds a job by number or ERP reference, with its history', async () =
   const sale = addSale(w, { receipt: false });
   await scanNow(w);
   await drain(w);
-  expect((await w.read.search('CTL', sale.docNo))[0]?.docNo === sale.docNo, 'by number');
-  expect((await w.read.search('CTL', sale.id))[0]?.docNo === sale.docNo, 'by ERP reference');
+  expect((await w.read.search('CTL', { q: sale.docNo })).items[0]?.docNo === sale.docNo, 'by number');
+  expect((await w.read.search('CTL', { q: sale.id })).items[0]?.docNo === sale.docNo, 'by ERP reference');
   const view = await w.read.job('CTL', (await jobOf(w, refOf('SALES', sale.id))).id);
   expect(view.history.length > 0 && view.plain.length > 0 && view.xml.includes('<ENVELOPE>') && /unproven/.test(view.honesty), 'job view');
 });
@@ -915,17 +1086,24 @@ const sha = (xml: string) => createHash('sha256').update(xml, 'utf8').digest('he
  * real agent, every part and every failure names the exportId the request was leased with (agent protocol section 10).
  */
 async function serveReads(w: World, company = 'CTL', opts: { masters?: boolean; from?: string; tooLarge?: (r: any) => boolean } = {}) {
-  for (let round = 0; round < 10; round++) {
+  if (opts.masters) await w.requests.askMasters(w.prisma, await conn(w, company), new Date());
+  for (let round = 0; round < 30; round++) {
     const { requests } = (await w.agent.readRequests(AGENT, company, 20)) as { requests: any[] };
-    if (!requests.length) return;
+    if (!requests.length) {
+      const c = await conn(w, company);
+      if (c) await w.pull.work(c);
+      if (!(await w.prisma.tallyReadRequest.count({ where: { companyId: company, state: 'PENDING' } }))) return;
+      continue;
+    }
     for (const r of requests) {
-      const run = { requestId: r.requestId, exportId: r.exportId, part: 1, parts: 1 };
+      const run = { requestId: r.requestId, exportId: r.exportId, part: 1, parts: 1, last: true, ms: 5 };
       if (r.kind === 'EXPORT_MASTERS' && !opts.masters) {
-        await w.agent.upload(AGENT, company, { ...run, error: 'not in this case' } as any);
+        await w.prisma.tallyReadRequest.deleteMany({ where: { id: r.requestId } });
         continue;
       }
       if (opts.tooLarge?.(r)) {
-        await w.agent.upload(AGENT, company, { ...run, error: 'EXPORT_TOO_LARGE: over 5 MB' } as any);
+        // One of a run already given up: the agent is told its lease is lost, and drops it
+        await w.agent.upload(AGENT, company, { ...run, error: 'EXPORT_TOO_LARGE: over 5 MB' } as any).catch((e: any) => expect(e?.response?.error === 'LEASE_LOST', 'only a lost lease'));
         continue;
       }
       const xml = w.tally.exportFor(r.kind, r.params, opts.from);
@@ -935,9 +1113,9 @@ async function serveReads(w: World, company = 'CTL', opts: { masters?: boolean; 
   }
 }
 
-/** A regular read now, as after Send next. */
+/** What changed in Tally is read now: its counters are heard, and whatever the service asks for is answered. */
 async function regularRead(w: World, company = 'CTL', from?: string) {
-  await w.reads.requestRegularRead(w.prisma as any, await conn(w, company));
+  await heard(w, company);
   await serveReads(w, company, { from });
 }
 
@@ -972,20 +1150,19 @@ it('an edit is found by the regular read, shown side by side, and nothing is ove
   expect(view.appLines!.length > 0 && view.tallyLines.length > 0 && view.appTotal === sale.total && view.tallyTotal === Math.round((sale.total - 10) * 100) / 100, 'both sides, line by line');
   expect(w.readers.views.get('v_tally_sales')!.find((r) => r.doc_id === sale.id)!.grand_total === sale.total, 'the invoice is unchanged');
   expect((await w.prisma.tallyAuditLog.count()) === before, 'the automatic read adds no audit line');
-  const c = await conn(w);
-  expect(Number(c.readWatermark) === w.tally.alter, 'the watermark moves to the highest alteration read');
+  expect(Number((await w.prisma.tallyPullCursor.findFirst({ where: { stream: 'CHANGES' } })).position) === w.tally.alter, 'the position moves to the last change read');
   await regularRead(w);
   expect((await w.prisma.tallyDifference.count({ where: { kind: 'EDITED' } })) === 1, 'reading again opens nothing new');
 });
 
-it('Send next asks for a regular read', async () => {
+it('Send next marks one job, and asks Tally for nothing by itself', async () => {
   const w = await world();
   addSale(w, { receipt: false });
   await scanNow(w);
   await w.actions.sendNext('CTL');
-  expect((await w.prisma.tallyReadRequest.count({ where: { kind: 'EXPORT_ALTERED_SINCE', state: 'PENDING' } })) === 1, 'one read waits for the agent');
   await w.actions.sendNext('CTL');
-  expect((await w.prisma.tallyReadRequest.count({ where: { kind: 'EXPORT_ALTERED_SINCE' } })) === 1, 'never two at once');
+  expect((await w.prisma.tallyReadRequest.count({})) === 0, 'a change in Tally is heard from its counter, not asked after');
+  expect((await w.prisma.tallyJob.count({ where: { sendNow: true } })) === 1, 'one job goes next');
 });
 
 it('re-sending the app’s version alters the voucher in Tally: no second voucher, and it matches again', async () => {
@@ -1079,13 +1256,13 @@ it('an export from the wrong company is refused and nothing is read', async () =
   expect(!(await difference(w, 'DIRECT')), 'no difference');
   const up = await w.prisma.tallyUpload.findFirst({ where: { error: { not: null } } }) as any;
   expect(/came from FOOD SOLUTIONS/.test(up?.error ?? '') && up.body === null, 'the reason is kept, the body cleared');
-  expect(Number((await conn(w)).readWatermark) === 100, 'the watermark stays');
+  expect(Number((await w.prisma.tallyPullCursor.findFirst({ where: { stream: 'CHANGES' } })).position) === 100, 'the position stays');
 });
 
 it('the exports are read defensively: bad entries left out', async () => {
-  const m = readMasterList('<ENVELOPE><HEADER><SVCURRENTCOMPANY>CHOICE TRADE LINKS</SVCURRENTCOMPANY></HEADER><LEDGER NAME="X"><PARENT>Sundry Debtors</PARENT><LEDGERENTRIES.LIST/></LEDGER><UNIT NAME="Kg"><DECIMALPLACES> 3</DECIMALPLACES></UNIT><VOUCHERTYPE NAME="Sales"/></ENVELOPE>');
-  expect(m.company === 'CHOICE TRADE LINKS' && m.masters.length === 3 && m.masters.find((x) => x.type === 'UNIT')?.decimals === 3, 'masters, units with decimals, and the company');
-  const v = readVouchers('<ENVELOPE><VOUCHER VCHTYPE="Payment"><DATE>20261107</DATE><MASTERID>7</MASTERID></VOUCHER><VOUCHER><DATE>not a date</DATE></VOUCHER><VOUCHER VCHTYPE="X"><DATE>20261107</DATE>');
+  const m = readMasterList('<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DESC><CMPINFO><LEDGER>412</LEDGER><UNIT>3</UNIT></CMPINFO><STATICVARIABLES><SVCURRENTCOMPANY>CHOICE TRADE LINKS</SVCURRENTCOMPANY></STATICVARIABLES></DESC><DATA><LEDGER NAME="X"><PARENT>Sundry Debtors</PARENT><LEDGERENTRIES.LIST/></LEDGER><UNIT NAME="Kg"><DECIMALPLACES> 3</DECIMALPLACES></UNIT><VOUCHERTYPE NAME="Sales"/></DATA></BODY></ENVELOPE>');
+  expect(m.problem === null && m.skipped === 0 && m.company === 'CHOICE TRADE LINKS' && m.masters.length === 3 && m.masters.find((x) => x.type === 'UNIT')?.decimals === 3, 'masters, units with decimals, and the company');
+  const v = readVouchers('<ENVELOPE><DATA><VOUCHER VCHTYPE="Payment"><DATE>20261107</DATE><MASTERID>7</MASTERID></VOUCHER><VOUCHER><DATE>not a date</DATE></VOUCHER><VOUCHER VCHTYPE="X"><DATE>20261107</DATE>');
   expect(v.vouchers.length === 1 && v.vouchers[0].masterId === 7 && v.skipped >= 1 && v.truncated, 'a broken voucher is counted and left out');
 });
 
@@ -1105,7 +1282,6 @@ it('the master export stores Tally’s names, and Fix mapping checks against the
   expect((await jobOf(w, refOf('SALES', sale.id))).state === 'QUEUED', 'Fix mapping takes the name; pre-flight finds it in Tally');
   // A master export that names another company never replaces the list
   w.tally.masterList = [{ type: 'LEDGER', name: 'Other' }];
-  await w.reads.requestMasters(w.prisma as any, 'CTL');
   await serveReads(w, 'CTL', { masters: true, from: 'FOOD SOLUTIONS' });
   expect((await w.prisma.tallyMasterName.count({ where: { companyId: 'CTL' } })) === listed, 'the stored list is kept');
 });
@@ -1155,7 +1331,8 @@ it('nightly: balances and quantities compare documents with what Tally accepted,
   const run = await nightlyRun(w);
   expect(run.state === 'DONE' && run.parties.length === 0 && run.items.length === 0, 'no party or item row: the same documents on both sides');
   expect(run.clean === true, 'clean');
-  expect((await w.prisma.tallyReadRequest.count({ where: { runId: run.id } })) === 1, 'only the day export: no closing balance or stock export');
+  const asked = (await w.prisma.tallyReadRequest.findMany({ where: { runId: run.id } })).map((r: any) => r.kind);
+  expect(asked.filter((k: string) => k === 'EXPORT_VOUCHER_TYPES').length === 1 && asked.every((k: string) => k === 'EXPORT_VOUCHER_TYPES' || k === 'EXPORT_LIST_BY_TYPE'), 'the types and a light list of each: no closing balance or stock export');
   // A document Tally does not hold yet still shows, by what it moved
   const unsent = addSale(w, { receipt: false });
   await scanNow(w);
@@ -1178,26 +1355,34 @@ it('nightly: World Market stock compares as the WM- item', async () => {
   expect(row && row.app === 5 && row.tally === 7 && row.name === 'Mango Juice', 'compared as WM-Mango Juice: the 2 the unsent sale moved, not Tally’s opening 8');
 });
 
-it('nightly: runs at 02:30 once across pods, waits for every export, and keeps the latest 30 runs', async () => {
+it('nightly: runs at 02:30 once across pods, waits for every list, and keeps the latest 30 runs', async () => {
   const w = await world();
-  await serveReads(w); // the master list asked for at pairing, out of the way
   const c = await conn(w);
   const first = await w.nightly.startScheduled(c);
   const second = await w.nightly.startScheduled(c);
-  expect(first?.requests === 1 && second === null, 'one scheduled run a day: the 31 days in one range');
+  expect(first?.requests === 1 && second === null, 'one scheduled run a day: the voucher types are asked first');
   await throws(() => w.nightly.start('CTL', ADMIN as any), 'NIGHTLY_RUNNING', 'a second run while one waits');
-  // The window is one export, one range (business logic 12, step 1). It arrives in two parts, split on voucher boundaries as
-  // the agent splits a large export, and the run waits for every part
-  const { requests } = (await w.agent.readRequests(AGENT, 'CTL', 1)) as { requests: any[] };
-  const r = requests[0];
-  const dayAfter = (d: string) => new Date(Date.parse(`${d}T00:00:00Z`) + DAY).toISOString().slice(0, 10);
-  const parts = [w.tally.exportFor(r.kind, { from: r.params.from, to: r.params.from }), w.tally.exportFor(r.kind, { from: dayAfter(r.params.from), to: r.params.to })];
-  await w.agent.upload(AGENT, 'CTL', { requestId: r.requestId, exportId: r.exportId, part: 1, parts: 2, sha256: sha(parts[0]), xml: parts[0] } as any);
-  await w.reads.process(r.requestId);
-  expect((await w.prisma.tallyNightlyRun.findUnique({ where: { id: first!.runId } }) as any).state === 'WAITING_FOR_TALLY', 'still waiting for the rest of the export');
-  await w.agent.upload(AGENT, 'CTL', { requestId: r.requestId, exportId: r.exportId, part: 2, parts: 2, sha256: sha(parts[1]), xml: parts[1] } as any);
-  await w.reads.process(r.requestId);
-  expect((await w.prisma.tallyNightlyRun.findUnique({ where: { id: first!.runId } }) as any).state === 'DONE', 'done when the last part is in');
+  const state = async () => (await w.prisma.tallyNightlyRun.findUnique({ where: { id: first!.runId } }) as any).state;
+  const put = (r: any, part: number, xml: string, last: boolean) => w.agent.upload(AGENT, 'CTL', { requestId: r.requestId, exportId: r.exportId, part, parts: last ? part : null, last, sha256: sha(xml), xml } as any);
+  const types = ((await w.agent.readRequests(AGENT, 'CTL', 1)) as any).requests[0];
+  await put(types, 1, w.tally.exportFor(types.kind, types.params), true);
+  await w.reads.process(types.requestId);
+  // One list per type, each of them waited for; one arrives in two parts, its total known only with the last (streaming)
+  const { requests } = (await w.agent.readRequests(AGENT, 'CTL', 20)) as { requests: any[] };
+  expect(requests.length === 2 && requests.every((r) => r.kind === 'EXPORT_LIST_BY_TYPE' && r.priority === 'HEAVY'), 'a light list of each type');
+  const none = w.tally.exportFor('EXPORT_LIST_BY_TYPE', { voucherType: 'none' });
+  const one: any = await put(requests[0], 1, none, false);
+  expect(one.received === 1 && one.parts === null && one.done === false, 'one part stored, the total not known yet');
+  const same: any = await put(requests[0], 1, none, false);
+  expect(same.received === 1, 'the same part again changes nothing');
+  const two: any = await put(requests[0], 2, none, true);
+  expect(two.received === 2 && two.parts === 2 && two.done === true, 'the last part gives the total');
+  await w.reads.process(requests[0].requestId);
+  await w.pull.work(c);
+  expect((await state()) === 'WAITING_FOR_TALLY', 'still waiting for the other list');
+  await put(requests[1], 1, none, true);
+  await w.reads.process(requests[1].requestId);
+  expect((await state()) === 'DONE', 'done when the last list is in');
   for (let i = 0; i < 31; i++) await w.prisma.tallyNightlyRun.create({ data: { companyId: 'CTL', mode: 'SIMULATED', state: 'DONE', by: 'usr-arun', at: new Date(Date.now() - (i + 2) * DAY), windowFrom: new Date(), compared: {}, vouchers: [], parties: [], items: [] } });
   await nightlyRun(w);
   expect((await w.prisma.tallyNightlyRun.count({ where: { companyId: 'CTL' } })) === 30, 'only the latest 30 are kept');
@@ -1230,7 +1415,7 @@ it('the nightly check names a job closed with a note, and its figures are what T
   await w.actions.resolve('CTL', ADMIN as any, job.id, 'Accounts entered it by hand');
   w.tally.locked = false;
   const run = await nightlyRun(w);
-  expect(JSON.stringify(run.unsent) === JSON.stringify([{ docNo: sale.docNo, note: 'Accounts entered it by hand' }]), 'named as not sent, with the note');
+  expect(sameJson(run.unsent, [{ docNo: sale.docNo, note: 'Accounts entered it by hand' }]), 'named as not sent, with the note');
   expect(run.clean === true, 'clean: a person decided');
   expect(run.vouchers[0]?.appCount === 1 && run.vouchers[0].appTotal === sale.total && run.vouchers[0].tallyCount === 0 && run.vouchers[0].tallyTotal === 0, 'the app holds it, Tally does not');
   expect(run.vouchers[0].cause.includes(`1 not sent, closed with a note (${sale.docNo})`), 'the cause names it');
@@ -1292,8 +1477,10 @@ it('counts read as plain English', async () => {
     await w.differences.resolve('CTL', ADMIN as any, (await difference(w, 'DIRECT')).id, 'Bank charges');
   }
   expect((await nightlyRun(w)).vouchers[0]?.cause === '2 Tally entries left out with a note', '2 Tally entries left out with a note');
-  const one = causeFor({ ledgerName: (n) => n, itemName: (n) => n, pending: [], open: [], accepted: [{ voucherType: 'Contra', number: null, date: '2026-11-07', party: null, narration: null, ledgers: [], stock: [] }], leftOut: [], unsent: [] }, { type: 'Contra', date: '2026-11-07' });
-  expect(one === '1 difference accepted with a note', 'one, not ones');
+  const key = causeKey.type('Contra', '2026-11-07');
+  const tally = new CauseTally([key], (n) => n, (n) => n);
+  tally.add('accepted', { voucherType: 'Contra', number: null, date: '2026-11-07', party: null, narration: null, ledgers: [], stock: [] });
+  expect(tally.text(key) === '1 difference accepted with a note', 'one, not ones');
 });
 
 // ---------------------------------------------------------------------------
@@ -1302,7 +1489,7 @@ it('counts read as plain English', async () => {
 
 /** Leases the next job and reports `outcome` on its first step (or on the read-back with `afterImport`). */
 async function report(w: World, outcome: string, opts: { afterImport?: boolean; agentError?: string } = {}): Promise<{ jobId: string; answer: any }> {
-  const job: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0');
+  const job: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0');
   let cur = { attemptId: job.attemptId, step: job.step, request: job.request };
   if (opts.afterImport) {
     const ans: any = await w.agent.result(AGENT, 'CTL', job.jobId, { attemptId: cur.attemptId, step: cur.step, ...w.tally.answer(cur.step, cur.request) });
@@ -1321,7 +1508,7 @@ it('BACKUP_WINDOW: back in line with no attempt or backoff used, the health show
   expect(answer.next === null && j.attempts === 0 && j.nextAttemptAt === null && j.leasedBy === null, 'no attempt counted, no backoff');
   expect(j.state === 'HELD' && /backup/.test(j.heldReason ?? ''), 'held for the backup, as the demo holds it');
   expect((await conn(w)).backup === true && /backup/.test((await w.read.console('CTL')).health.text ?? ''), 'the health strip shows the backup');
-  expect(!(await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0')), 'nothing is leased during it');
+  expect(!(await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0')), 'nothing is leased during it');
   await hello(w);
   await drain(w);
   expect((await jobOf(w, refOf('SALES', sale.id))).state === 'SYNCED' && w.tally.vouchers.length === 1, 'sent once the backup ends');
@@ -1347,7 +1534,7 @@ it('WRONG_COMPANY: straight to a person with no retries, the health shows it, an
   const j = await jobById(w, jobId);
   expect(j.state === 'DLQ' && j.errorCode === 'WRONG_COMPANY' && /FOOD SOLUTIONS is loaded/.test(j.errorText) && /Open it in Tally/.test(j.howToFix ?? j.errorText), 'to a person, with the reason');
   expect((await conn(w)).wrongCompany === true && /another company loaded/.test((await w.read.console('CTL')).health.text ?? ''), 'the health strip shows it');
-  expect(!(await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0')), 'nothing else is sent to the wrong company');
+  expect(!(await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0')), 'nothing else is sent to the wrong company');
   await hello(w);
   expect((await jobById(w, jobId)).state === 'DLQ' && (await conn(w)).wrongCompany === false, 'a hello with the paired company open ends the hold, but never retries by itself');
   await w.actions.retry('CTL', ADMIN as any, jobId);
@@ -1360,88 +1547,87 @@ it('hello with no product (Tally down): accepted, and no job is leased until a h
   const { plainToInstance } = await import('class-transformer');
   const { validate } = await import('class-validator');
   const { HelloDto } = await import('../src/modules/tally/agent/dto/agent.dto');
-  const body = { agentVersion: '1.0.0', tally: { product: null, reachable: false, companies: [] } };
+  const body = { agentVersion: '1.1.0', tally: { product: null, reachable: false, companies: [] } };
   expect((await validate(plainToInstance(HelloDto, body))).length === 0, 'a null product passes validation');
   addSale(w, { receipt: false });
   await scanNow(w);
   await w.agent.hello({ ...AGENT, companies: ['CTL'] }, body as any);
   expect((await conn(w)).agentProduct === null, 'the product is unknown');
-  expect(!(await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0')), 'no lease while it is unknown');
+  expect(!(await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0')), 'no lease while it is unknown');
   await hello(w);
   await skipBackoff(w);
-  expect(!!(await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0')), 'leased once a hello names FAKE');
+  expect(!!(await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0')), 'leased once a hello names FAKE');
 });
 
 it('every next step carries lookup and expect, as the lease does', async () => {
   const w = await world();
   const sale = addSale(w, { receipt: false });
   await scanNow(w);
-  const job: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0');
+  const job: any = await w.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0');
   expect(job.lookup.kind === 'EXPORT_VOUCHER_BY_REMOTEID' && job.lookup.params.remoteId === sale.id && job.expect.number === sale.docNo, 'the lease');
   const ans: any = await w.agent.result(AGENT, 'CTL', job.jobId, { attemptId: job.attemptId, step: job.step, ...w.tally.answer(job.step, job.request) });
   const n = ans.next;
   expect(n.step === 'READ_BACK' && n.request.kind === 'EXPORT_VOUCHER_BY_MASTERID', 'the read-back');
-  expect(n.lookup.kind === 'EXPORT_VOUCHER_BY_REMOTEID' && n.lookup.params.remoteId === sale.id && n.lookup.params.voucherType === 'Sales (R) Retail', 'lookup on next');
+  expect(n.lookup.kind === 'EXPORT_VOUCHER_BY_REMOTEID' && n.lookup.params.remoteId === sale.id && Object.keys(n.lookup.params).length === 1, 'lookup on next: by our reference only');
   expect(n.expect.remoteId === sale.id && n.expect.number === sale.docNo && typeof n.expect.masterId === 'number', 'expect on next, with Tally’s id');
 });
 
-it('EXPORT_TOO_LARGE: a nightly range is asked for again in halves until it fits, and the run finishes', async () => {
+it('EXPORT_TOO_LARGE: a list is asked for again month by month, and the run finishes', async () => {
   const w = await world();
-  await serveReads(w); // the master list asked for at pairing, out of the way
   const sale = addSale(w);
   await scanNow(w);
   await drain(w);
   const started = await w.nightly.start('CTL', ADMIN as any);
-  const span = (r: any) => (r.kind === 'EXPORT_DAY' ? (new Date(`${r.params.to}T00:00:00Z`).getTime() - new Date(`${r.params.from}T00:00:00Z`).getTime()) / DAY + 1 : 0);
-  await serveReads(w, 'CTL', { tooLarge: (r) => span(r) > 8 });
-  const reqs = await w.prisma.tallyReadRequest.findMany({ where: { runId: started.runId, kind: 'EXPORT_DAY' } }) as any[];
-  const split = reqs.filter((r) => r.state === 'FAILED' && /Split in two/.test(r.error));
-  const done = reqs.filter((r) => r.state === 'DONE');
-  expect(split.length >= 2 && done.every((r) => span({ kind: 'EXPORT_DAY', params: r.params }) <= 8), 'split in halves until each fits');
-  const covered = new Set(done.flatMap((r) => { const out: string[] = []; for (let d = new Date(`${r.params.from}T00:00:00Z`).getTime(); d <= new Date(`${r.params.to}T00:00:00Z`).getTime(); d += DAY) out.push(new Date(d).toISOString().slice(0, 10)); return out; }));
-  expect(covered.size === 31, 'the halves cover the 31 days once');
+  await serveReads(w, 'CTL', { tooLarge: (r) => r.kind === 'EXPORT_LIST_BY_TYPE' && !r.params.month && r.params.voucherType === 'Sales (R) Retail' });
+  const reqs = await w.prisma.tallyReadRequest.findMany({ where: { runId: started.runId, kind: 'EXPORT_LIST_BY_TYPE' } }) as any[];
+  const split = reqs.filter((r) => r.state === 'FAILED' && /month by month/.test(r.error));
+  const months = reqs.filter((r) => r.params.month);
+  expect(split.length === 1 && months.length >= 2 && months.every((r) => r.state === 'DONE' && r.params.voucherType === 'Sales (R) Retail'), 'the large type is listed month by month');
   const run = await w.prisma.tallyNightlyRun.findUnique({ where: { id: started.runId } }) as any;
   expect(run.state === 'DONE' && run.clean === true && (await jobOf(w, refOf('SALES', sale.id))).state === 'VERIFIED', 'the run finishes as usual');
 });
 
-it('EXPORT_TOO_LARGE: one day that will not fit fails the nightly run with the reason; a read-back that will not fit goes to a person', async () => {
+it('EXPORT_TOO_LARGE: a month that will not fit fails the nightly run with the reason; a read-back that will not fit goes to a person', async () => {
   const w = await world();
-  await serveReads(w);
   const started = await w.nightly.start('CTL', ADMIN as any);
-  await serveReads(w, 'CTL', { tooLarge: (r) => r.kind === 'EXPORT_DAY' });
+  await serveReads(w, 'CTL', { tooLarge: (r) => r.kind === 'EXPORT_LIST_BY_TYPE' });
   const run = await w.prisma.tallyNightlyRun.findUnique({ where: { id: started.runId } }) as any;
-  expect(run.state === 'FAILED' && /even for one day/.test(run.failedReason), 'the run shows why it failed');
+  expect(run.state === 'FAILED' && /could not be made/.test(run.failedReason), 'the run shows why it failed');
   expect((await w.prisma.tallyAuditLog.count({ where: { action: 'TALLY_NIGHTLY' } })) === 1, 'audited once');
+  expect((await w.prisma.tallyReadRequest.count({ where: { runId: started.runId, state: { in: ['PENDING', 'LEASED'] } } })) === 0, 'nothing more is asked for it');
   addSale(w, { receipt: false });
   await scanNow(w);
   await throws(() => report(w, 'EXPORT_TOO_LARGE'), 'VALIDATION_FAILED', 'an import is never too large to export');
-  // The refused report changed nothing: the agent still holds the job, and gets the same attempt back
+  // Handed out again it would be a look-up: put back as it was
+  await w.prisma.tallyJob.updateMany({ where: { state: 'SENDING' }, data: { state: 'QUEUED', leasedBy: null, leasedAt: null, leaseExpiresAt: null, attemptId: null, step: null } });
+  // The refused report changed nothing: the job is the agent's still
   const { jobId } = await report(w, 'EXPORT_TOO_LARGE', { afterImport: true });
   const j = await jobById(w, jobId);
   expect(j.state === 'DLQ' && j.errorCode === 'EXPORT_TOO_LARGE' && j.outcomeUnknown === true, 'to a person, looked up first on any retry');
 });
 
-it('the regular read never starts from watermark 0: a synced job’s read-back, or the first nightly check, sets it first', async () => {
+it('reading starts from the first counters heard, never from 0; our own pushes ask for nothing', async () => {
   const w = await world();
-  await w.prisma.tallyConnection.updateMany({ where: { companyId: 'CTL' }, data: { readWatermark: BigInt(0) } });
-  expect((await w.reads.requestRegularRead(w.prisma as any, await conn(w))) === false, 'not asked for from 0');
+  await w.prisma.tallyPullCursor.deleteMany({});
+  await w.prisma.tallyConnection.updateMany({ where: { companyId: 'CTL' }, data: { vchCounter: null, counterAt: null } });
+  const asked = () => w.prisma.tallyReadRequest.count({ where: { kind: 'EXPORT_ALTERED_WINDOW' } });
   await w.reads.schedule(await conn(w));
-  await w.actions.sendNext('CTL');
-  expect((await w.prisma.tallyReadRequest.count({ where: { kind: 'EXPORT_ALTERED_SINCE' } })) === 0, 'neither by the scan nor by Send next');
-  // The first nightly check: the highest alteration id in its exports starts the read
-  const direct = w.tally.direct('Contra', ist(new Date()), '9', [['HDFC BANK', -50, true], ['CASH IN HAND - OFFICE', 50, true]]);
-  await nightlyRun(w);
-  expect(Number((await conn(w)).readWatermark) === direct.alterId && !!(await difference(w, 'DIRECT')), 'set from the nightly, which found the entry itself');
-  // A synced job's read-back sets it too, when nothing has
-  await w.prisma.tallyConnection.updateMany({ where: { companyId: 'CTL' }, data: { readWatermark: BigInt(0) } });
-  const sale = addSale(w, { receipt: false });
+  expect((await asked()) === 0, 'no counter heard: nothing is asked');
+  await heard(w);
+  expect((await asked()) === 0 && Number((await w.prisma.tallyPullCursor.findFirst({ where: { stream: 'CHANGES' } })).position) === 100, 'the first counters are where reading starts');
+  // Our own push moves the counter: every number of the span is accounted for, so the position moves with no request
+  addSale(w);
   await scanNow(w);
   await drain(w);
-  const v = w.tally.byNumber(sale.docNo);
-  expect(Number((await conn(w)).readWatermark) === v.alterId, 'set from the read-back');
-  expect((await w.reads.requestRegularRead(w.prisma as any, await conn(w))) === true, 'now the regular read is asked for');
-  const req = await w.prisma.tallyReadRequest.findFirst({ where: { kind: 'EXPORT_ALTERED_SINCE' } }) as any;
-  expect(req.params.alterIdAfter === v.alterId, 'from that alteration id');
+  await heard(w);
+  expect((await asked()) === 0 && Number((await w.prisma.tallyPullCursor.findFirst({ where: { stream: 'CHANGES' } })).position) === w.tally.alter, 'all ours: no request');
+  // Someone else's change is asked for, from there, whole since it is small
+  w.tally.direct('Contra', ist(new Date()), '9', [['HDFC BANK', -50, true], ['CASH IN HAND - OFFICE', 50, true]]);
+  await heard(w);
+  const req = await w.prisma.tallyReadRequest.findFirst({ where: { kind: 'EXPORT_ALTERED_WINDOW' } }) as any;
+  expect(req.params.after === w.tally.alter - 1 && req.params.upTo === w.tally.alter && req.params.full === true, 'one window, from where reading stood');
+  await serveReads(w);
+  expect(!!(await difference(w, 'DIRECT')), 'and the entry is found');
 });
 
 // ---------------------------------------------------------------------------
@@ -1450,7 +1636,7 @@ it('the regular read never starts from watermark 0: a synced job’s read-back, 
 
 /** The world the case below works in, and a CTL lease in it with no wait. */
 let w0: World | null = null;
-const leaseCtl = () => w0!.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.0.0') as Promise<any>;
+const leaseCtl = () => w0!.agent.lease(AGENT, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '1.1.0') as Promise<any>;
 
 it('a person’s Retry of a job Tally may hold starts with a lookup: refused read-back, unreadable export, export from another company', async () => {
   for (const how of ['REFUSED', 'UNREADABLE', 'OTHER_COMPANY'] as const) {
@@ -1463,7 +1649,9 @@ it('a person’s Retry of a job Tally may hold starts with a lookup: refused rea
     const body: any =
       how === 'REFUSED' ? { outcome: 'REFUSED_BY_AGENT', agentError: 'BAD_PARAMS: masterId' }
       : how === 'UNREADABLE' ? { outcome: 'EXPORTED', exportXml: '<ENVELOPE><BODY>' }
-      : { outcome: 'EXPORTED', exportXml: '<ENVELOPE><BODY><DESC><STATICVARIABLES><SVCURRENTCOMPANY>FOOD SOLUTIONS</SVCURRENTCOMPANY></STATICVARIABLES></DESC></BODY></ENVELOPE>' };
+      : { outcome: 'EXPORTED', exportXml: w.tally.envelope('', 'FOOD SOLUTIONS') };
+    // A read-back that was not answered is tried again, five times in all
+    if (how === 'UNREADABLE') await w.prisma.tallyJob.updateMany({ where: { id: job.jobId }, data: { readBackTries: 4 } });
     await w.agent.result(AGENT, 'CTL', job.jobId, { attemptId: rb.attemptId, step: 'READ_BACK', ...body });
     const j = await jobById(w, job.jobId);
     expect(j.state === 'DLQ' && j.outcomeUnknown === true, `${how}: to a person, marked for a lookup`);
@@ -1609,8 +1797,8 @@ it('holds read only what each waiting series needs, never its history', async ()
 
 it('upload parts from two runs of one read request never mix', async () => {
   const w = (w0 = await world());
-  await serveReads(w);
-  await w.reads.requestRegularRead(w.prisma as any, await conn(w));
+  w.tally.direct('Contra', ist(new Date()), '9', [['HDFC BANK', -50, true], ['CASH IN HAND - OFFICE', 50, true]]);
+  await heard(w);
   const first = ((await w.agent.readRequests(AGENT, 'CTL', 5)) as any).requests[0];
   expect(!!first?.exportId, 'a lease carries an export id');
   const xml = w.tally.exportFor(first.kind, first.params);
@@ -1650,7 +1838,7 @@ it('a hello naming a journal entry the service took back marks the job for a loo
   await scanNow(w);
   const job: any = await leaseCtl();
   const say = (state: string, attemptId = job.attemptId) =>
-    w.agent.hello({ ...AGENT, companies: ['CTL'] }, { agentVersion: '1.0.0', tally: { product: 'FAKE', reachable: true, backup: false, companies: [{ name: defaultMapping('CTL').tallyCompany, guid: null, open: true }] }, journal: { inFlight: { jobId: job.jobId, attemptId, step: 'IMPORT', state } } } as any) as Promise<any>;
+    w.agent.hello({ ...AGENT, companies: ['CTL'] }, { agentVersion: '1.1.0', tally: { product: 'FAKE', reachable: true, backup: false, companies: [{ name: defaultMapping('CTL').tallyCompany, guid: null, open: true }] }, journal: { inFlight: { jobId: job.jobId, attemptId, step: 'IMPORT', state } } } as any) as Promise<any>;
   expect((await say('REPLIED')).inFlight?.action === 'LOOKUP_THEN_REPORT', 'still leased: report it');
   // Taken back without a lookup mark (as a disable before outcomeUnknown existed would have)
   await w.prisma.tallyJob.updateMany({ where: { id: job.jobId }, data: { state: 'QUEUED', step: null, attemptId: null, leasedBy: null, outcomeUnknown: false } });
@@ -1678,7 +1866,7 @@ it('masters are matched without regard to case, as Tally matches them', async ()
   expect(!!m && m.action === 'CREATE', 'a new customer gets its ledger job');
   // Its reply was lost, and Tally holds the ledger in capitals
   await w.prisma.tallyJob.updateMany({ where: { id: m.id }, data: { outcomeUnknown: true } });
-  w.tally.masters.push({ type: 'LEDGER', name: 'HOTEL BLUE MOON' });
+  w.tally.holdMaster('LEDGER', 'HOTEL BLUE MOON');
   await drain(w);
   const after = await jobById(w, m.id);
   expect(after.state === 'SYNCED' && w.tally.masters.length === 1, 'found by name in another case: not created again, read back, done');
@@ -1691,7 +1879,7 @@ it('Tally reported down by the hello: the head job uses its attempts with nothin
   const b = addSale(w, { no: 6, receipt: false });
   await scanNow(w);
   const down = (backup = false) =>
-    w.agent.hello({ ...AGENT, companies: ['CTL'] }, { agentVersion: '1.0.0', tally: { product: null, reachable: false, backup, companies: [] } } as any);
+    w.agent.hello({ ...AGENT, companies: ['CTL'] }, { agentVersion: '1.1.0', tally: { product: null, reachable: false, backup, companies: [] } } as any);
   // Inside a backup window: a hold, no attempt
   await w.prisma.tallyMapping.update({ where: { companyId: 'CTL' }, data: { backupWindows: [{ from: '00:00', to: '23:59' }] } });
   await down();
@@ -1725,6 +1913,7 @@ it('Tally reported down by the hello: the head job uses its attempts with nothin
 it('a group move that reaches Tally waits to tell customer-receivables while there is no signing key, and never blocks the queue', async () => {
   const w = await world();
   const c = w.readers.views.get('v_tally_customers')![0];
+  w.tally.holdMaster('LEDGER', 'Hotel Sea Pearl', { PARENT: 'LEKHA' });
   Object.assign(c, { tally_group_pending: 'BIJU', key: 'BIJU' });
   const sale = addSale(w, { receipt: false });
   await scanNow(w);
@@ -1750,7 +1939,7 @@ it('external tokens: own key and audience, active marker, revoke by iat, compani
   const sign = (claims: Record<string, unknown>, key = ext.privateKey, k = kid) =>
     jwt.sign({ iss: 'auth-staff-service', aud: 'choice-external', sub: `ext:${AGENT.clientId}`, client_type: 'TALLY_CONNECTOR', companies: ['CTL'], permissions: AGENT.permissions, token_use: 'external', jti: randomUUID(), iat: now, exp: now + 3600, ...claims }, key, { algorithm: 'RS256', keyid: k });
   const redis = new FakeRedis();
-  const prisma = new FakePrisma();
+  const prisma = await nextDatabase();
   await prisma.tallyConnection.create({ data: { companyId: 'CTL', clientId: AGENT.clientId, tallyCompanyName: 'CHOICE TRADE LINKS', syncStart: new Date(), baselineAt: new Date(), createdBy: 'x' } });
   const guard = new ExternalAuthGuard(redis as any, prisma as any, config);
   const ctx = (token: string, company = 'CTL') => {
@@ -1834,7 +2023,6 @@ it('units: filled when Tally’s master list is read, and jobs held only for UNK
   expect(j2.state === 'DLQ' && j2.errorCode === 'UNKNOWN_UNIT', 'Tally’s units known and no Kg: UNKNOWN_UNIT');
   // The next list holds KG: the unit is filled automatically and the job goes again
   w.tally.masterList = [{ type: 'UNIT', name: 'NOS', decimals: 0 }, { type: 'UNIT', name: 'KG', decimals: 2 }];
-  await w.reads.requestMasters(w.prisma as any, 'CTL');
   await serveReads(w, 'CTL', { masters: true });
   const units = (await w.prisma.tallyMapping.findUnique({ where: { companyId: 'CTL' } }) as any).units as any[];
   expect(units.some((u) => u.name === 'KG' && u.decimals === 2 && u.auto), 'the mapping holds Tally’s units with their decimals');
@@ -1894,22 +2082,22 @@ it('every scan compares every customer, supplier and item master: an older suppl
   expect((await jobsOf(w, refOf('STOCK_ITEM', 'item-9'))).length === 1, 'the same key on the next scan: nothing more');
 });
 
-it('the regular read is asked for every minute while the agent is connected, never from watermark 0', async () => {
+it('what changed in Tally is asked for once, and again only when its counter moves on', async () => {
   const w = await world();
+  const asked = (where: any = {}) => w.prisma.tallyReadRequest.count({ where: { kind: 'EXPORT_ALTERED_WINDOW', ...where } });
+  await w.reads.schedule(await conn(w));
+  expect((await asked()) === 0, 'the counter has not moved: nothing is asked, whatever the time');
+  w.tally.direct('Contra', ist(new Date()), '9', [['HDFC BANK', -50, true], ['CASH IN HAND - OFFICE', 50, true]]);
+  await heard(w);
+  await heard(w);
+  await w.reads.schedule(await conn(w));
+  expect((await asked()) === 1, 'asked once while it waits');
   await serveReads(w);
-  const c = await conn(w);
-  const t0 = new Date();
-  await w.reads.schedule(c, t0);
-  expect((await w.prisma.tallyReadRequest.count({ where: { kind: 'EXPORT_ALTERED_SINCE', state: 'PENDING' } })) === 1, 'asked for');
-  await serveReads(w);
-  await w.prisma.tallyReadRequest.updateMany({ where: { kind: 'EXPORT_ALTERED_SINCE' }, data: { createdAt: new Date(t0.getTime() - 60_000) } });
-  await w.reads.schedule(await conn(w), t0);
-  expect((await w.prisma.tallyReadRequest.count({ where: { kind: 'EXPORT_ALTERED_SINCE' } })) === 2, 'again a minute later, not after 5');
-  await w.prisma.tallyConnection.updateMany({ where: { companyId: 'CTL' }, data: { readWatermark: BigInt(0) } });
-  await serveReads(w);
-  await w.prisma.tallyReadRequest.updateMany({ where: { kind: 'EXPORT_ALTERED_SINCE' }, data: { createdAt: new Date(t0.getTime() - 120_000) } });
-  await w.reads.schedule(await conn(w), t0);
-  expect((await w.prisma.tallyReadRequest.count({ where: { kind: 'EXPORT_ALTERED_SINCE' } })) === 2, 'never from watermark 0');
+  await heard(w);
+  expect((await asked()) === 1, 'read: nothing more until it moves');
+  w.tally.direct('Contra', ist(new Date()), '10', [['HDFC BANK', -60, true], ['CASH IN HAND - OFFICE', 60, true]]);
+  await heard(w);
+  expect((await asked({ state: 'PENDING' })) === 1 && (await asked()) === 2, 'it moved: the next window');
 });
 
 it('who did it: byName and settledByName come from auth’s staff directory', async () => {
@@ -2053,17 +2241,19 @@ it('held jobs are rebuilt with their documents read in batches, never one by one
 it('holds page through the waiting jobs and never read a payload', async () => {
   const w = await world();
   const base = { companyId: 'CTL', mode: 'SIMULATED', kind: 'PETTY_CASH', action: 'CREATE', lane: 'VOUCHER', docDate: new Date(), docAt: new Date(), key: '', payloadXml: '<VOUCHER/>' };
-  for (let n = 1; n <= 1005; n++) w.prisma.tallyJob.rows.push({ ...base, id: `hp${n}`, ref: `PETTY_CASH:hp${n}`, docId: `hp${n}`, docNo: `PC-${n}`, seq: BigInt(++w.prisma.seq), state: 'QUEUED', dependsOn: [], heldReason: null, errorCode: null, seriesKey: null, seriesFy: null, seriesNo: null });
-  const calls: any[] = [];
-  const orig = w.prisma.tallyJob.findMany.bind(w.prisma.tallyJob);
-  (w.prisma.tallyJob as any).findMany = async (args: any) => {
-    if (args?.where?.state?.in?.includes?.('QUEUED') && args?.where?.NOT) calls.push(args);
-    return orig(args);
+  const rows = Array.from({ length: 1005 }, (_, i) => ({ ...base, id: `hp${i + 1}`, ref: `PETTY_CASH:hp${i + 1}`, docId: `hp${i + 1}`, docNo: `PC-${i + 1}`, state: 'QUEUED' }));
+  await w.prisma.tallyJob.createMany({ data: rows });
+  const calls: string[] = [];
+  const orig = w.prisma.$queryRaw;
+  w.prisma.$queryRaw = (strings: TemplateStringsArray, ...values: unknown[]) => {
+    const sql = strings.join('?');
+    if (sql.includes('/* waiting-page */') && values.includes('QUEUED') && values.includes('VOUCHER')) calls.push(sql);
+    return orig(strings, ...values);
   };
   const mapping = { ...defaultMapping('CTL'), backupWindows: [], sendSalesCancel: false } as any;
   await w.queue.refreshHolds(w.prisma as any, { ...(await conn(w)), backup: true }, mapping, new Date());
-  (w.prisma.tallyJob as any).findMany = orig;
-  expect(calls.length === 2 && calls.every((a) => a.take === 1000 && !a.select.payloadXml), 'two pages of 1000 by seq, no payload selected');
+  w.prisma.$queryRaw = orig;
+  expect(calls.length === 2 && calls.every((s) => /LIMIT/.test(s) && !/SELECT[^F]*payloadXml/.test(s)), 'two pages of 1000 by seq, no payload selected');
   expect((await w.prisma.tallyJob.count({ where: { state: 'HELD', heldReason: { contains: 'backup' } } })) >= 1005, 'every page held');
 });
 
@@ -2077,15 +2267,14 @@ it('Download XML streams the envelope, and a range past the cap is refused, neve
   const text = await xmlText(dl);
   expect(text.startsWith('<ENVELOPE>') && text.endsWith('</ENVELOPE>') && text.includes(sale.docNo) && dl.count >= 1, 'a whole envelope with the voucher');
   const base = { companyId: 'CTL', mode: 'SIMULATED', kind: 'PETTY_CASH', action: 'CREATE', lane: 'VOUCHER', docDate: j.docDate, docAt: new Date(), key: '', payloadXml: '<VOUCHER/>', state: 'SYNCED' };
-  for (let n = 1; n <= 5001; n++) w.prisma.tallyJob.rows.push({ ...base, id: `x${n}`, ref: `PETTY_CASH:x${n}`, docId: `x${n}`, docNo: `PC-${n}`, seq: BigInt(++w.prisma.seq) });
+  await w.prisma.tallyJob.createMany({ data: Array.from({ length: 5001 }, (_, i) => ({ ...base, id: `x${i + 1}`, ref: `PETTY_CASH:x${i + 1}`, docId: `x${i + 1}`, docNo: `PC-${i + 1}` })) });
   await throws(() => w.read.xmlDownload('CTL', { from: d, to: d }), 'RANGE_TOO_LARGE', 'more than 5000 vouchers');
 });
 
 it('the console shows every open difference before settled ones', async () => {
   const w = await world();
   const diff = (state: string, foundAt: Date, i: number) => ({ id: `d${i}`, companyId: 'CTL', mode: 'SIMULATED', kind: 'DIRECT', state, voucherLinkId: `l${i}`, voucherType: 'Payment', date: new Date(), foundAt, foundBy: 'READ', tally: { voucherType: 'Payment', number: null, date: '2026-11-01', party: null, narration: '', ledgers: [], stock: [] }, jobRef: null, docNo: null, number: null, party: null, settledBy: null, settledAt: null, note: null, appEffect: null, refusedReason: null });
-  w.prisma.tallyDifference.rows.push(diff('OPEN', new Date(Date.now() - 30 * DAY), 0));
-  for (let i = 1; i <= 300; i++) w.prisma.tallyDifference.rows.push(diff('RESOLVED', new Date(Date.now() - i * 1000), i));
+  await w.prisma.tallyDifference.createMany({ data: [diff('OPEN', new Date(Date.now() - 30 * DAY), 0), ...Array.from({ length: 300 }, (_, i) => diff('RESOLVED', new Date(Date.now() - (i + 1) * 1000), i + 1))] });
   const view = await w.read.console('CTL');
   expect(view.differences[0]?.id === 'd0' && view.differences.length === 100, 'the old open one first, 100 in all');
 });
@@ -2435,7 +2624,7 @@ it('bring-in: never queued back: the scan links the new document to the Tally vo
   await scanNow(w);
   const job = await jobOf(w, refOf('SALES', sale.id));
   expect(job?.state === 'SYNCED' && job.origin === 'BROUGHT_IN' && Number(job.tallyMasterId) === Number(masterId), 'its job is SYNCED, linked to the voucher');
-  expect(job?.dependsOn.length === 0 && JSON.stringify(job?.compareTo) === JSON.stringify(parsed), 'judged by Tally’s version, waiting for nothing');
+  expect(job?.dependsOn.length === 0 && sameJson(job?.compareTo, parsed), 'judged by Tally’s version, waiting for nothing');
   const history: any[] = await w.prisma.tallyAttempt.findMany({ where: { jobId: job.id } });
   expect(history.length === 1 && history[0].outcome === 'BROUGHT_IN' && history[0].by === ADMIN.id, 'its history: brought in, by the person');
   expect((await w.prisma.tallyVoucherLink.findUnique({ where: { id: link.id } }) as any).ref === refOf('SALES', sale.id), 'the voucher link names the job');
@@ -2664,8 +2853,11 @@ Module._load = function (request, ...rest) {
   // has nothing else holding the event loop, and Node would exit quietly, with code 0, before the timer fires: every later
   // case unrun and no summary. This handle holds the loop until the summary is written
   const keepAlive = setInterval(() => undefined, 1_000);
+  const only = process.env.ONLY;
   for (const [name, fn] of cases) {
+    if (only && !only.toLowerCase().split('|').some((o) => name.toLowerCase().includes(o))) continue;
     const before = failures.length;
+    inUse = 0;
     try {
       await fn();
     } catch (e: any) {
@@ -2674,6 +2866,9 @@ Module._load = function (request, ...rest) {
     console.log(`${failures.length === before ? 'PASS' : 'FAIL'}  ${name}`);
   }
   clearInterval(keepAlive);
+  for (const d of databases) await d.$disconnect();
+  await checkTransitions(names.map(urlOf), expect, ['NEW > SENDING']); // one case makes a leased job by hand
+  await dropDatabases();
   console.log(`\n${passed} checks passed, ${failures.length} failed`);
   for (const f of failures) console.log(`  FAIL ${f}`);
   process.exit(failures.length ? 1 : 0);

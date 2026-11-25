@@ -1,0 +1,5 @@
+# The shared date cases (P9): byte-identical with every service and the web, LF only (the tests check the hash)
+test/fixtures/dates.golden.json text eol=lf
+# The shared job runner (background-jobs.md): byte-identical in every service that uses it
+src/common/jobs/job-runner.ts text eol=lf
+src/common/jobs/job-runner.md text eol=lf

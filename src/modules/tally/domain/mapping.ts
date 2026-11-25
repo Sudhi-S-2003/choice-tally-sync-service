@@ -14,15 +14,16 @@ export function defaultMapping(company: string): MappingData {
     godown: 'Main Location',
     wmPrefix: 'WM-',
     wmStockGroup: 'WOLRD MARKET', // spelled so in Tally
-    priceUdf: { tag: '_UDF_788535242', index: 6089, lulu: 'S' },
+    priceUdf: { tag: '_UDF_788535242', index: 6089 },
     debtorsGroup: 'Sundry Debtors',
     creditorsGroup: 'Sundry Creditors for Purchases',
     // Filled from Tally's master list each time it is read (auto entries); a person's entries (PUT /tally/mapping) stay and
     // win. Until the list is read, a quantity goes in the ERP's own unit name, as the demo does (resolveUnit)
     units: [],
     backupWindows: [],
-    // Decision 2 is open: a sale's CANCEL is held until it is made
-    sendSalesCancel: false,
+    // D-N10 settled decision 2: a sale cancelled after its voucher left is cancelled in Tally (before, its job is withdrawn). False holds those
+    sendSalesCancel: true,
+    typeCheck: 'WARN' as const,
   };
   const common = { creditNote: 'Credit Note', purchase: 'Purchase', receipt: 'Receipt', payment: 'Payment', contra: 'Contra', stockJournal: 'Stock Journal' };
   const taxes = { sales: 'GST SALES', cgst: 'CGST', sgst: 'SGST', igst: 'IGST', roundOff: 'ROUNDED OFF' };
@@ -55,6 +56,22 @@ export const SALES_SERIES: Record<string, { company: string; type: 'INST' | 'RET
 
 /** The credit note series key. Each company numbers its own notes. */
 export const CREDIT_NOTE_SERIES = 'CN';
+
+/** Each company's own credit note prefix, as customer-receivables mints it (CREDIT_NOTE_PREFIXES there): CTL/CN-281/26-27. */
+export const CREDIT_NOTE_PREFIXES: Record<string, string> = { CTL: 'CTL/CN', FS: 'FS/CN' };
+export const creditNotePrefix = (companyId: string) => CREDIT_NOTE_PREFIXES[companyId] ?? `${companyId}/CN`;
+
+/**
+ * A credit note number on the company's own CN series (CTL/CN-281/26-27, or ctl/cn-0281/26-27 as Tally may write it): its serial and
+ * year, as receivables reads it (onCreditNoteSeries). Any other format, another company's prefix or a type of Tally's own (TCN-90000),
+ * is null: such a note is in no series of the app, never waited for in number order and never moves it.
+ */
+export function onCreditNoteSeries(companyId: string, no: string | null | undefined): { value: number; fy: string | null } | null {
+  const prefix = creditNotePrefix(companyId).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+  const m = new RegExp(`^${prefix}-(\\d{1,9})(?:/(\\d{2}-\\d{2}))?$`, 'i').exec((no ?? '').trim());
+  const value = m ? Number(m[1]) : 0;
+  return m && value >= 1 ? { value, fy: m[2] ?? null } : null;
+}
 
 /** GST state codes (first two digits of a GSTIN) → state names as Tally lists them (demo lib/gstStates.ts). */
 export const GST_STATES: Record<string, string> = {
@@ -218,6 +235,9 @@ export function unitsFromTally(current: UnitEntry[], tallyUnits: { name: string;
   }
   return [...manual, ...auto];
 }
+
+/** Tally's own words, or a ledger's name that may be a bank's: a long run of digits keeps its last four. */
+export const maskDigits = (text: string): string => text.replace(/\d{9,}/g, (m) => `••••${m.slice(-4)}`);
 
 /** Masks a bank's name to its last 4 characters, as office cash narrations do: "HDFC ••••1234". */
 export function maskBank(name: string | null | undefined): string {

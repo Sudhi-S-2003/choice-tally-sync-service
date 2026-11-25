@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma, TallyConnection } from '@prisma/client';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { AGENT_ALIVE_MS } from '../domain/rules';
+import { hiddenText, stillHidden } from '../pull/period';
 import type { TallyMode } from '../domain/types';
 
 type Db = Prisma.TransactionClient | PrismaService;
@@ -26,11 +27,17 @@ export class ConnectionsService {
 
   healthText(conn: TallyConnection | null, now = new Date()): string | null {
     if (!conn) return 'No connection is paired for this company.';
+    if (conn.breakerAt) return conn.breakerReason ?? 'Tally stopped twice in half an hour: nothing is sent or read until someone resumes it.';
+    if (conn.heldCode) return conn.heldReason ?? 'Nothing is sent for this company until someone releases it.';
     if (!this.agentAlive(conn, now)) return 'No agent connected.';
-    if (!conn.tallyReachable) return 'Tally is not running on the server PC.';
+    // Whether it is closed or stuck is the agent's to say, in its own words
+    if (!conn.tallyReachable) return conn.tallyVersion ? `Tally does not answer. ${conn.tallyVersion}.` : 'Tally does not answer on the server PC.';
+    if (conn.recheckSince) return 'Tally stopped, restarted or fell silent: what it holds is checked before anything is sent.';
     if (conn.wrongCompany) return `Tally has another company loaded, not ${conn.tallyCompanyName}.`;
     if (!conn.companyOpen) return `${conn.tallyCompanyName} is not open in Tally.`;
     if (conn.backup) return 'Tally is taking a backup: nothing is sent until it ends.';
+    if (conn.noCounterSince) return 'Tally has not given its change counter: what is changed there is not read.';
+    if (stillHidden(conn, now)) return `${hiddenText(conn)}.`;
     return null;
   }
 }

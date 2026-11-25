@@ -14,9 +14,10 @@
 // a transfer between two godowns that post to the same Tally item; goods received; a counter closing; opening balances and
 // opening bills; a bill waiting for acceptance. Those never reach a builder, or the builder returns null.
 // Pure: no I/O. A problem a person must fix throws TallyProblem; a document that cannot be built yet throws TallyWait.
-import { lineAmounts, near, orderTotals, round2, round3 } from './calc';
-import { isWmGodown, Names, resolveUnit, SALES_SERIES, SETTING_LABEL, SettingLedger, stateName, CREDIT_NOTE_SERIES, maskBank } from './mapping';
-import { istDate, refOf, seriesFyOf, seriesNumber, TallyProblem, TallyWait } from './rules';
+import { businessDateOf, daysBetween } from '../../../common/utils/date.util';
+import { LineAmounts, lineAmounts, near, orderTotals, round2, round3 } from './calc';
+import { isWmGodown, Names, resolveUnit, SALES_SERIES, SETTING_LABEL, SettingLedger, stateName, CREDIT_NOTE_SERIES, maskBank, onCreditNoteSeries } from './mapping';
+import { refOf, seriesFyOf, seriesNumber, TallyProblem, TallyWait } from './rules';
 import type {
   AnyDoc, BankMode, Book, BuiltVoucher, ContraRow, CreditNoteDoc, CustomerRow, GodownRow, ItemRow, MappingData, MdRow, PettyRow, ProblemSubject,
   PurchaseDoc, ReceiptDoc, RefundRow, SalesDoc, StockDocDoc, SupplierPaymentDoc, SupplierRow, TallyAction, TallyJobKind, TenderMode, TransferDoc, UsedName,
@@ -24,7 +25,11 @@ import type {
 import { amt, esc, tag, tallyDate } from './xml';
 
 const yesNo = (b: boolean) => (b ? 'Yes' : 'No');
-const dateOf = (d: Date) => istDate(d);
+/**
+ * A voucher date from an instant of an owner's row: its business date in the business zone (date.util businessDateOf). A DATE
+ * column (invoice_date, cheque_date, bill_date) already arrives as YYYY-MM-DD text and is used as it is.
+ */
+const dateOf = (d: Date) => businessDateOf(d);
 
 const OPENING_TAG = (action: TallyAction, type: string, view: string, ref: string, date: string, fields: string) =>
   `<VOUCHER REMOTEID="${esc(ref)}" VCHTYPE="${esc(type)}" ACTION="${action === 'ALTER' ? 'Alter' : action === 'CANCEL' ? 'Cancel' : 'Create'}" OBJVIEW="${view}">` +
@@ -50,7 +55,8 @@ const inventoryLine = (list: string, l: InvLine) =>
   (l.ledger ? `<ACCOUNTINGALLOCATIONS.LIST>${tag('LEDGERNAME', l.ledger)}<ISDEEMEDPOSITIVE>${yesNo(l.deemedPositive)}</ISDEEMEDPOSITIVE><ISPARTYLEDGER>No</ISPARTYLEDGER><AMOUNT>${amt(l.amount)}</AMOUNT></ACCOUNTINGALLOCATIONS.LIST>` : '') +
   `</${list}>`;
 
-const rateText = (r: number, unit: string) => `${r.toFixed(2)}/${unit}`;
+/** A rate as sent: two decimals, and a document's own up to four, zeros after the second cut: `52.50/Kg`, `52.1234/Kg`. */
+const rateText = (r: number, unit: string, decimals: 2 | 4) => `${r.toFixed(decimals).replace(/(\.\d\d\d*?)0+$/, '$1')}/${unit}`;
 
 const settingSubject = (which: SettingLedger): ProblemSubject => ({ kind: 'LEDGER_SETTING', id: which, name: SETTING_LABEL[which] });
 const mappedSubject = (key: keyof MappingData['ledgers']): ProblemSubject => ({ kind: 'LEDGER_SETTING', id: `MAPPING:${key}`, name: `The ${key} ledger in the Tally mapping` });
@@ -101,9 +107,9 @@ class Build {
     return `${q.toFixed(u.decimals)} ${u.name}`;
   }
 
-  /** A rate per the item's Tally unit: `52.50/Kg`. */
-  rate(r: number, it: Pick<ItemRow, 'primary_uom' | 'uom_precision'>) {
-    return rateText(r, this.unit(it).name);
+  /** A rate per the item's Tally unit: `52.50/Kg`. The rate of a bill, a credit note or a supplier's bill has up to four decimals. */
+  rate(r: number, it: Pick<ItemRow, 'primary_uom' | 'uom_precision'>, decimals: 2 | 4 = 2) {
+    return rateText(r, this.unit(it).name, decimals);
   }
 
   item(id: string): ItemRow {
@@ -178,13 +184,18 @@ class Build {
  * A numbered document's series read from its number alone, for when its voucher cannot be built (a brought-in job still
  * belongs to its series, or the series would wait for it for ever): a sale's key is the prefix before the dash when it is a
  * sales series of this company (CR-00077/26-27 → CR, 77, 26-27); a credit note is CN with the number in it
- * (CTL/CN-281/26-27 → 281). Any other kind, or a number of another shape, has no series.
+ * (CTL/CN-281/26-27 → 281) only on this company's own prefix (TCN-90000 of a type of Tally's own has none). Any other kind, or
+ * a number of another shape, has no series.
  */
 export function seriesOfDocNo(kind: TallyJobKind, docNo: string | null | undefined, companyId: string): { seriesKey: string | null; seriesFy: string | null; seriesNo: number | null } {
   const none = { seriesKey: null, seriesFy: null, seriesNo: null };
   const no = seriesNumber(docNo);
   if (no == null) return none;
-  if (kind === 'CREDIT_NOTE') return { seriesKey: CREDIT_NOTE_SERIES, seriesFy: seriesFyOf(docNo), seriesNo: no };
+  if (kind === 'CREDIT_NOTE') {
+    // Only this company's own prefix: a note numbered in a type of Tally's own (TCN-90000) is in no series of the app
+    const own = onCreditNoteSeries(companyId, docNo);
+    return own ? { seriesKey: CREDIT_NOTE_SERIES, seriesFy: own.fy ?? seriesFyOf(docNo), seriesNo: own.value } : none;
+  }
   if (kind !== 'SALES') return none;
   const key = /^([A-Z]+)-/.exec(docNo ?? '')?.[1];
   return key && SALES_SERIES[key]?.company === companyId ? { seriesKey: key, seriesFy: seriesFyOf(docNo), seriesNo: no } : none;
@@ -197,11 +208,10 @@ export function salesVoucherType(book: Book, invoiceNo: string, seriesKey: strin
   return s.type === 'LULU' ? v.salesLulu : s.type === 'RET' ? v.salesRetail : v.salesInstitutional;
 }
 
-/** The price-level label in the UDF: Lulu → the mapping's Lulu label, MRP / retail / cash and carry → Cash & Carry. */
-const levelLabel = (m: MappingData, level: string | null | undefined, channel: string | null | undefined) => {
-  if (level === 'LULU' || channel === 'LULU') return m.priceUdf.lulu;
-  if (level === 'MRP' || level === 'RETAIL' || level === 'CASH_AND_CARRY') return 'Cash & Carry';
-  return level ?? 'INSTITUTIONAL';
+/** What the price UDF carries for a bill at a level: the level's own text (inventory, v_price_levels.tally_udf), else its code. */
+const levelLabel = (book: Book, level: string | null | undefined) => {
+  if (!level) throw new TallyProblem('BUILD_FAILED', 'The document and its customer name no price level.');
+  return book.priceLevels.get(level) ?? level;
 };
 const udf = (m: MappingData, label: string) =>
   `<UDF:${m.priceUdf.tag}.LIST DESC="" ISLIST="YES" TYPE="String" INDEX="${m.priceUdf.index}"><UDF:${m.priceUdf.tag} DESC="">${esc(label)}</UDF:${m.priceUdf.tag}></UDF:${m.priceUdf.tag}.LIST>`;
@@ -214,6 +224,10 @@ function irnTags(book: Book, doc: { irn: string | null; ack_no: string | null; a
 
 const EWAY_LIVE = ['PART_A', 'ACTIVE', 'EXPIRED'];
 
+interface StoredLine { gst_rate: number; taxable_amount: number; cgst_amount: number; sgst_amount: number; igst_amount: number; line_total: number }
+/** A line's amounts as its owner stored them, exact: what the document says. */
+const storedLine = (l: StoredLine): LineAmounts => ({ taxableAmount: round2(l.taxable_amount), cgstAmount: round2(l.cgst_amount), sgstAmount: round2(l.sgst_amount), igstAmount: round2(l.igst_amount), lineTotal: round2(l.line_total) });
+
 export function salesVoucher(book: Book, d: SalesDoc, action: TallyAction = 'CREATE'): BuiltVoucher {
   const b = new Build(book);
   const { h } = d;
@@ -223,10 +237,10 @@ export function salesVoucher(book: Book, d: SalesDoc, action: TallyAction = 'CRE
   const party = b.customerLedger(c);
   const seriesKey = d.document?.series_key ?? h.series_prefix;
   const type = salesVoucherType(book, h.doc_no, seriesKey);
-  const lines = d.lines.map((i) => lineAmounts(i.requested_qty, i.unit_price, i.gst_rate, h.is_inter_state));
+  const lines = d.lines.map(storedLine);
   const t = orderTotals(lines, h.extra_charges, h.discount_amount ?? 0);
-  lines.forEach((l, k) => {
-    const i = d.lines[k];
+  d.lines.forEach((i, k) => {
+    const l = lineAmounts(i.requested_qty, i.unit_price, i.gst_rate, h.is_inter_state);
     if (!near(l.taxableAmount, i.taxable_amount) || !near(l.cgstAmount, i.cgst_amount) || !near(l.sgstAmount, i.sgst_amount) || !near(l.igstAmount, i.igst_amount)) {
       throw new TallyProblem('AMOUNT_MISMATCH', `${h.doc_no}: line ${k + 1} does not match the app's arithmetic.`);
     }
@@ -235,9 +249,13 @@ export function salesVoucher(book: Book, d: SalesDoc, action: TallyAction = 'CRE
     if (!near(t[k], stored)) throw new TallyProblem('AMOUNT_MISMATCH', `${h.doc_no}: ${k} ${stored} differs from the recomputed ${t[k]}.`);
   }
   const date = h.invoice_date ?? dateOf(h.at);
-  const creditDays = (h.credit_amount > 0 || h.delivery_required) && (c.credit_days ?? 0) > 0 ? c.credit_days : undefined;
+  // S2: the credit period is the bill's own due date (stored by order-sales at invoicing) less the invoice date, per invoice,
+  // so Tally's due date is the app's whatever the customer's terms are now. Sent on account or on a delivery, as before; a
+  // sale with no due date sends none.
+  const dueIn = (h.credit_amount > 0 || h.delivery_required) && h.due_date ? daysBetween(date, h.due_date) : 0;
+  const creditDays = dueIn > 0 ? dueIn : undefined;
   const state = stateName(c.state_code) ?? 'Kerala';
-  const label = levelLabel(m, h.price_level, h.channel ?? c.channel);
+  const label = levelLabel(book, h.price_level ?? c.default_price_level);
   const header =
     tag('VOUCHERNUMBER', h.doc_no) + tag('REFERENCE', h.doc_no) + tag('REFERENCEDATE', tallyDate(date)) +
     tag('PARTYLEDGERNAME', party) + tag('PARTYNAME', party) + tag('BASICBUYERNAME', c.name) + tag('BASICBASEPARTYNAME', party) + tag('PARTYMAILINGNAME', c.name) + tag('PARTYGSTIN', c.gstin) +
@@ -256,7 +274,7 @@ export function salesVoucher(book: Book, d: SalesDoc, action: TallyAction = 'CRE
       const it = b.item(i.item_id);
       const stockItem = b.stockAt(it, b.godown(i.godown_id));
       const q = b.qty(i.requested_qty, it);
-      return inventoryLine('ALLINVENTORYENTRIES.LIST', { stockItem, godown: m.godown, batch: m.batch, actual: q, billed: q, rate: b.rate(i.unit_price, it), amount: lines[k].taxableAmount, deemedPositive: false, ledger: sales });
+      return inventoryLine('ALLINVENTORYENTRIES.LIST', { stockItem, godown: m.godown, batch: m.batch, actual: q, billed: q, rate: b.rate(i.unit_price, it, 4), amount: lines[k].taxableAmount, deemedPositive: false, ledger: sales });
     })
     .join('');
   const partyLine = ledgerLine('LEDGERENTRIES.LIST', { ledger: party, deemedPositive: true, party: true, amount: -t.grandTotal, inner: bill(h.doc_no, 'New Ref', -t.grandTotal, creditDays) });
@@ -312,14 +330,16 @@ export function receiptVoucher(book: Book, d: ReceiptDoc, action: TallyAction = 
       const banks = xs
         .filter((x) => x.mode !== 'CASH')
         .map((x) =>
-          `<BANKALLOCATIONS.LIST>${tag('DATE', tallyDate(date))}${tag('INSTRUMENTDATE', tallyDate(x.cheque_date ? dateOf(x.cheque_date) : date))}${tag('TRANSACTIONTYPE', TRANSACTION[x.mode as BankMode])}${tag('PAYMENTFAVOURING', party)}` +
+          `<BANKALLOCATIONS.LIST>${tag('DATE', tallyDate(date))}${tag('INSTRUMENTDATE', tallyDate(x.cheque_date ?? date))}${tag('TRANSACTIONTYPE', TRANSACTION[x.mode as BankMode])}${tag('PAYMENTFAVOURING', party)}` +
           `${tag('INSTRUMENTNUMBER', x.reference)}${tag('BANKNAME', x.bank_name)}${tag('PAYMENTMODE', 'Transacted')}${tag('BANKPARTYNAME', party)}<AMOUNT>${amt(-x.amount)}</AMOUNT></BANKALLOCATIONS.LIST>`)
         .join('');
       return ledgerLine('ALLLEDGERENTRIES.LIST', { ledger, deemedPositive: true, party: true, amount: -round2(xs.reduce((s, x) => s + x.amount, 0)), inner: banks });
     })
     .join('');
-  // Receipts carry no REFERENCE and no number from the app: Tally numbers them, and the app's number goes in the narration.
-  const header = tag('PARTYLEDGERNAME', party) + narration(h.doc_id, h.doc_no);
+  // D-N1 (S1 3.1): a receipt goes with the app's RCT number, as a sale does, so Tally and the app show one number. Whether the
+  // receipt type keeps it is the voucher-type check's (P4 4.8): a type that numbers by itself is warned of, or held with HOLD
+  if (!h.doc_no) throw new TallyProblem('BUILD_FAILED', 'The receipt has no number yet.');
+  const header = tag('VOUCHERNUMBER', h.doc_no) + tag('PARTYLEDGERNAME', party) + narration(h.doc_id, h.doc_no);
   const parents = new Set<string>();
   const labels: Record<string, string> = {};
   if (order) {
@@ -377,7 +397,7 @@ export function purchaseVoucher(book: Book, d: PurchaseDoc, action: TallyAction 
   const m = book.mapping;
   const s = b.supplier(h.supplier_id);
   const party = b.supplierLedger(s);
-  const lines = d.lines.map((l) => lineAmounts(l.qty, l.rate, l.gst_rate, h.is_inter_state));
+  const lines = d.lines.map(storedLine);
   const t = orderTotals(lines);
   for (const [k, stored] of [['subtotal', h.subtotal], ['cgstAmount', h.cgst_amount], ['sgstAmount', h.sgst_amount], ['igstAmount', h.igst_amount]] as const) {
     if (!near(t[k], stored)) throw new TallyProblem('AMOUNT_MISMATCH', `${h.doc_no}: ${k} ${stored} differs from the recomputed ${t[k]}.`);
@@ -403,7 +423,7 @@ export function purchaseVoucher(book: Book, d: PurchaseDoc, action: TallyAction 
         used = round2(used + amount);
         const stockItem = b.stockAt(it, b.godown(part.godownId));
         const q = b.qty(part.qty, it);
-        return inventoryLine('ALLINVENTORYENTRIES.LIST', { stockItem, godown: m.godown, batch: m.batch, actual: q, billed: q, rate: b.rate(l.rate, it), amount: -amount, deemedPositive: true, ledger });
+        return inventoryLine('ALLINVENTORYENTRIES.LIST', { stockItem, godown: m.godown, batch: m.batch, actual: q, billed: q, rate: b.rate(l.rate, it, 4), amount: -amount, deemedPositive: true, ledger });
       });
     })
     .join('');
@@ -475,11 +495,11 @@ export function creditNoteVoucher(book: Book, d: CreditNoteDoc, action: TallyAct
   const party = b.customerLedger(c);
   const date = dateOf(h.at);
   const type = m.voucherTypes.creditNote;
-  const lines = d.lines.map((l) => (l.qty != null ? lineAmounts(l.qty, l.rate ?? 0, l.gst_rate, h.is_inter_state) : { taxableAmount: l.taxable_amount, cgstAmount: l.cgst_amount, sgstAmount: l.sgst_amount, igstAmount: l.igst_amount, lineTotal: l.line_total }));
+  const lines = d.lines.map(storedLine);
   const t = orderTotals(lines, 0, h.discount_amount ?? 0);
   if (!near(t.grandTotal, h.total) || !near(t.roundOff, h.round_off)) throw new TallyProblem('AMOUNT_MISMATCH', `${h.doc_no}: the total does not match the app's arithmetic.`);
   const state = stateName(c.state_code) ?? 'Kerala';
-  const label = levelLabel(m, order?.price_level ?? c.default_price_level, order?.channel ?? c.channel);
+  const label = levelLabel(book, order?.price_level ?? c.default_price_level);
   const reason = h.reason === 'OTHER' && h.note ? h.note : h.reason;
   const header =
     tag('VOUCHERNUMBER', h.doc_no) + tag('REFERENCE', h.invoice_no ?? h.doc_no) + tag('REFERENCEDATE', tallyDate(order?.at ? order.invoice_date ?? dateOf(order.at) : date)) +
@@ -499,7 +519,7 @@ export function creditNoteVoucher(book: Book, d: CreditNoteDoc, action: TallyAct
       const amount = -lines[k].taxableAmount;
       if (l.qty == null) return inventoryLine('ALLINVENTORYENTRIES.LIST', { stockItem, godown: m.godown, batch: m.batch, actual: null, billed: null, rate: '', amount, deemedPositive: true, ledger: sales });
       const received = insp?.status === 'INSPECTED' ? round3((insp.good_qty ?? 0) + (insp.damaged_qty ?? 0)) : 0;
-      return inventoryLine('ALLINVENTORYENTRIES.LIST', { stockItem, godown: m.godown, batch: m.batch, actual: b.qty(received, it), billed: b.qty(l.qty, it), rate: b.rate(l.rate ?? 0, it), amount, deemedPositive: true, ledger: sales });
+      return inventoryLine('ALLINVENTORYENTRIES.LIST', { stockItem, godown: m.godown, batch: m.batch, actual: b.qty(received, it), billed: b.qty(l.qty, it), rate: b.rate(l.rate ?? 0, it, 4), amount, deemedPositive: true, ledger: sales });
     })
     .join('');
   // One Agst Ref per bill: issue, set-off and reversal rows netted (README decision 4)
@@ -533,10 +553,13 @@ export function creditNoteVoucher(book: Book, d: CreditNoteDoc, action: TallyAct
       labels[refOf('SALES', a.bill_order_id)] ??= a.ref;
     }
   }
+  // In the CN series only on this company's own prefix: the view's series_no reads the digits of any number (a note brought in from
+  // a type of Tally's own keeps Tally's number), so it is not taken on its own
+  const own = onCreditNoteSeries(book.companyId, h.doc_no);
   return b.done({
     xml: `${OPENING_TAG(action, type, INVOICE_VIEW, h.doc_id, date, header)}${items}${partyLine}${others}</VOUCHER>`,
     voucherType: type, docNo: h.doc_no, docDate: date, party, remoteId: h.doc_id,
-    seriesKey: CREDIT_NOTE_SERIES, seriesFy: h.fy ?? seriesFyOf(h.doc_no), seriesNo: h.series_no ?? seriesNumber(h.doc_no), parents: [...parents], parentLabels: labels,
+    seriesKey: own ? CREDIT_NOTE_SERIES : null, seriesFy: own ? (own.fy ?? h.fy ?? seriesFyOf(h.doc_no)) : null, seriesNo: own ? own.value : null, parents: [...parents], parentLabels: labels,
   });
 }
 
@@ -682,11 +705,19 @@ export function stockDocVoucher(book: Book, d: StockDocDoc, action: TallyAction 
 const langName = (n: string) => `<LANGUAGENAME.LIST><NAME.LIST TYPE="String"><NAME>${esc(n)}</NAME></NAME.LIST></LANGUAGENAME.LIST>`;
 const verb = (a: TallyAction) => (a === 'ALTER' ? 'Alter' : 'Create');
 
-function ledgerMaster(name: string, parent: string, p: { gstin: string | null; state: string; pincode?: string | null; address?: string | null; creditDays?: number | null }, action: TallyAction) {
+/**
+ * The ledger's default credit period. A ledger with none: nothing on a create; on an alteration, the empty element when the book
+ * says so (Book.clearCreditPeriod), so a period set earlier does not stay in Tally (S2-7). An alteration leaves out what it does not
+ * carry, so the element is the only way to clear it; whether TallyPrime clears it on an empty element is to be seen on a copy (E28).
+ */
+const creditPeriodTag = (days: number | null | undefined, action: TallyAction, clear: boolean) =>
+  days ? tag('BILLCREDITPERIOD', `${days} Days`) : action === 'ALTER' && clear ? '<BILLCREDITPERIOD></BILLCREDITPERIOD>' : '';
+
+function ledgerMaster(name: string, parent: string, p: { gstin: string | null; state: string; pincode?: string | null; address?: string | null; creditDays?: number | null }, action: TallyAction, clearCredit = false) {
   const reg = p.gstin ? 'Regular' : 'Unregistered';
   return (
     `<LEDGER NAME="${esc(name)}" ACTION="${verb(action)}">${tag('PARENT', parent)}${tag('COUNTRYOFRESIDENCE', 'India')}${tag('TAXTYPE', 'Others')}${tag('GSTREGISTRATIONTYPE', reg)}${tag('PARTYGSTIN', p.gstin)}<ISBILLWISEON>Yes</ISBILLWISEON>` +
-    (p.creditDays ? tag('BILLCREDITPERIOD', `${p.creditDays} Days`) : '') +
+    creditPeriodTag(p.creditDays, action, clearCredit) +
     `<LEDGSTREGDETAILS.LIST>${tag('APPLICABLEFROM', '20230401')}${tag('GSTREGISTRATIONTYPE', p.gstin ? 'Regular' : 'Unregistered/Consumer')}${tag('PLACEOFSUPPLY', p.state)}${tag('STATE', p.state)}${tag('GSTIN', p.gstin)}</LEDGSTREGDETAILS.LIST>` +
     `<LEDMAILINGDETAILS.LIST>${p.address ? `<ADDRESS.LIST TYPE="String">${tag('ADDRESS', p.address)}</ADDRESS.LIST>` : ''}${tag('APPLICABLEFROM', '20230401')}${tag('PINCODE', p.pincode)}${tag('MAILINGNAME', name)}${tag('STATE', p.state)}${tag('COUNTRY', 'India')}</LEDMAILINGDETAILS.LIST>` +
     `${langName(name)}</LEDGER>`
@@ -701,14 +732,17 @@ export function customerMaster(book: Book, c: CustomerRow, action: TallyAction =
   const name = b.n.customer(c);
   if (!name) throw new TallyProblem('NO_TALLY_NAME', `Customer ${c.name} has no Tally name.`, { kind: 'CUSTOMER', id: c.customer_id, name: c.name });
   const parent = c.tally_group_pending ?? c.tally_group ?? book.mapping.debtorsGroup;
-  return masterBuilt(b, ledgerMaster(name, parent, { gstin: c.gstin, state: stateName(c.state_code) ?? 'Kerala', pincode: c.pincode, address: c.address, creditDays: c.credit_days }, action), name, name);
+  // S2: a customer on a credit cycle has no default credit period (each sale carries its own); a "Days" customer keeps its days.
+  // Moved to a cycle, the alteration clears the period Tally still holds (S2-7)
+  const creditDays = c.credit_cycle == null ? c.credit_days : null;
+  return masterBuilt(b, ledgerMaster(name, parent, { gstin: c.gstin, state: stateName(c.state_code) ?? 'Kerala', pincode: c.pincode, address: c.address, creditDays }, action, book.clearCreditPeriod !== false), name, name);
 }
 
 export function supplierMaster(book: Book, s: SupplierRow, action: TallyAction = 'CREATE'): BuiltVoucher {
   const b = new Build(book);
   const name = b.n.supplier(s);
   if (!name) throw new TallyProblem('NO_TALLY_NAME', `Supplier ${s.name} has no Tally name.`, { kind: 'SUPPLIER', id: s.supplier_id, name: s.name });
-  return masterBuilt(b, ledgerMaster(name, book.mapping.creditorsGroup, { gstin: s.gstin, state: stateName(s.state_code) ?? 'Kerala', address: s.address, creditDays: s.payment_terms_days }, action), name, name);
+  return masterBuilt(b, ledgerMaster(name, book.mapping.creditorsGroup, { gstin: s.gstin, state: stateName(s.state_code) ?? 'Kerala', address: s.address, creditDays: s.payment_terms_days }, action, book.clearCreditPeriod !== false), name, name);
 }
 
 function stockItemMaster(b: Build, name: string, group: string, it: ItemRow, action: TallyAction) {

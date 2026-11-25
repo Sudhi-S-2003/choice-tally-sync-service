@@ -19,7 +19,20 @@ export interface ParsedStockLine {
   amount: number;
   /** The ledger of its accounting allocation (sales and purchases), which carries the same amount. */
   ledger: string | null;
+  /** The rate per unit as written, its decimals kept; absent when the line has none. Shown, never compared. */
+  rate?: string;
 }
+
+/**
+ * What the law numbers on a voucher: its IRN and its e-way bill. A field is there when the XML carries its element at all: null when
+ * that element is empty, left out when the XML does not have it (a limited fetch), and then nothing is said of it. The element names
+ * are the ones the payload uses; that TallyPrime keeps and exports them under the same names is NOT PROVED (experiment E28, a copy's
+ * e-invoiced sale read by its id with every field, before go-live). Until it is, a read-back that does not carry what was sent is a
+ * difference for a person, never a confirmation.
+ */
+export const STATUTORY_FIELDS = ['irn', 'irnAckNo', 'irnAckDate', 'ewayNo', 'ewayDate', 'ewayVehicle'] as const;
+export type StatutoryField = (typeof STATUTORY_FIELDS)[number];
+export type Statutory = Partial<Record<StatutoryField, string | null>>;
 
 export interface ParsedVoucher {
   voucherType: string;
@@ -29,6 +42,7 @@ export interface ParsedVoucher {
   narration: string | null;
   ledgers: ParsedLedgerLine[];
   stock: ParsedStockLine[];
+  statutory?: Statutory;
 }
 
 export const esc = (v: string | number) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
@@ -66,7 +80,9 @@ export const decode = (s: string) =>
     if (e[0] === '#') {
       const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : Number(e.slice(1));
       // Tally writes &#4; ("not set") and other control characters that XML 1.0 forbids: drop them.
-      return code < 32 && code !== 9 && code !== 10 && code !== 13 ? '' : String.fromCodePoint(code);
+      if (code < 32 && code !== 9 && code !== 10 && code !== 13) return '';
+      // Half a surrogate pair, or no character at all: PostgreSQL keeps neither
+      return !(code <= 0x10ffff) || (code >= 0xd800 && code <= 0xdfff) ? '�' : String.fromCodePoint(code);
     }
     return ENTITIES[e] ?? m;
   });
@@ -141,6 +157,25 @@ export function voucherBalance(v: XmlNode) {
   return round2(s) || 0;
 }
 
+/** The IRN and the e-way bill as far as a voucher's XML carries them. */
+function statutoryOf(v: XmlNode): Statutory | undefined {
+  const out: Statutory = {};
+  const has = (n: XmlNode, name: string) => n.children.some((c) => c.tag === name);
+  const text = (n: XmlNode, name: string) => val(n, name).trim() || null;
+  const date = (s: string | null) => (s ? isoDate(s) : null);
+  if (has(v, 'IRN')) out.irn = text(v, 'IRN');
+  if (has(v, 'IRNACKNO')) out.irnAckNo = text(v, 'IRNACKNO');
+  if (has(v, 'IRNACKDATE')) out.irnAckDate = date(text(v, 'IRNACKDATE'));
+  if (has(v, 'EWAYBILLDETAILS.LIST')) {
+    const e = filled(v, 'EWAYBILLDETAILS.LIST')[0];
+    const t = e ? filled(e, 'TRANSPORTDETAILS.LIST')[0] : undefined;
+    if (!e || has(e, 'BILLNUMBER')) out.ewayNo = e ? text(e, 'BILLNUMBER') : null;
+    if (!e || has(e, 'BILLDATE')) out.ewayDate = e ? date(text(e, 'BILLDATE')) : null;
+    if (!e || (t && has(t, 'VEHICLENUMBER'))) out.ewayVehicle = t ? text(t, 'VEHICLENUMBER')?.replace(/\s+/g, '').toUpperCase() ?? null : null;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 /** A voucher node as the console shows it and the read-back compares it. */
 export function parseVoucherNode(v: XmlNode): ParsedVoucher {
   const ledgers: ParsedLedgerLine[] = LEDGER_LISTS.flatMap((x) => filled(v, x)).map((l) => ({
@@ -154,14 +189,17 @@ export function parseVoucherNode(v: XmlNode): ParsedVoucher {
     const qty = m ? Number(m[1]) : 0;
     // On a sale and a Stock Journal's out list stock leaves; a purchase, a credit note and the in list bring it in.
     const inward = val(i, 'ISDEEMEDPOSITIVE') === 'Yes';
+    const rate = /[\d,]*\.?\d+/.exec(val(i, 'RATE'))?.[0].replace(/,/g, '');
     return {
       item: val(i, 'STOCKITEMNAME'),
       qty: inward ? qty : -qty,
       unit: m?.[2] ?? /(\S+)$/.exec(val(i, 'BILLEDQTY'))?.[1] ?? '',
       amount: num(val(i, 'AMOUNT')),
       ledger: val(filled(i, 'ACCOUNTINGALLOCATIONS.LIST')[0], 'LEDGERNAME') || null,
+      ...(rate ? { rate } : {}),
     };
   });
+  const statutory = statutoryOf(v);
   return {
     voucherType: v.attrs.VCHTYPE ?? val(v, 'VOUCHERTYPENAME'),
     number: val(v, 'VOUCHERNUMBER') || null,
@@ -170,6 +208,7 @@ export function parseVoucherNode(v: XmlNode): ParsedVoucher {
     narration: val(v, 'NARRATION') || null,
     ledgers,
     stock,
+    ...(statutory ? { statutory } : {}),
   };
 }
 
@@ -203,11 +242,11 @@ export function plainLines(p: ParsedVoucher) {
   const rows: { label: string; detail: string | null; debit: number | null; credit: number | null }[] = [];
   for (const s of p.stock) {
     if (s.ledger) continue;
-    rows.push({ label: s.item, detail: `${s.qty > 0 ? 'in' : 'out'} ${Math.abs(s.qty)} ${s.unit}`, debit: s.amount < 0 ? -s.amount : null, credit: s.amount > 0 ? s.amount : null });
+    rows.push({ label: s.item, detail: `${s.qty > 0 ? 'in' : 'out'} ${Math.abs(s.qty)} ${s.unit}${s.rate ? ` at ${s.rate}` : ''}`, debit: s.amount < 0 ? -s.amount : null, credit: s.amount > 0 ? s.amount : null });
   }
   for (const s of p.stock) {
     if (!s.ledger) continue;
-    rows.push({ label: `${s.ledger} · ${s.item}`, detail: `${Math.abs(s.qty)} ${s.unit}`, debit: s.amount < 0 ? -s.amount : null, credit: s.amount > 0 ? s.amount : null });
+    rows.push({ label: `${s.ledger} · ${s.item}`, detail: `${Math.abs(s.qty)} ${s.unit}${s.rate ? ` at ${s.rate}` : ''}`, debit: s.amount < 0 ? -s.amount : null, credit: s.amount > 0 ? s.amount : null });
   }
   for (const l of p.ledgers) {
     rows.push({ label: l.ledger, detail: l.bills.map((b) => `${b.type} ${b.name}`).join(', ') || null, debit: l.amount < 0 ? -l.amount : null, credit: l.amount > 0 ? l.amount : null });

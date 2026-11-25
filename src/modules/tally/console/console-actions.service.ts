@@ -2,12 +2,14 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { Prisma, TallyConnection, TallyJob } from '@prisma/client';
 import { ERROR_CODES, MAX_NOTE_LENGTH } from '../../../common/constants/business.constants';
 import { RequestUser } from '../../../common/decorators/current-user.decorator';
+import { isRealDate, startOfBusinessDay } from '../../../common/utils/date.util';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { TALLY_AUDIT, TallyAuditService } from '../audit/tally-audit.service';
 import { ConnectionsService } from '../connections/connections.service';
-import { maskBank, UNCHECKED_RENAME } from '../domain/mapping';
-import { isDone, PERSON_STATES } from '../domain/rules';
-import type { BankMode, ProblemSubject, TallyJobState } from '../domain/types';
+import { maskBank, maskDigits, UNCHECKED_RENAME } from '../domain/mapping';
+import type { MasterCheck } from '../domain/masters';
+import { isDone, PERSON_STATES, WAIT_PREFIX } from '../domain/rules';
+import type { BankMode, ProblemSubject, TallyErrorCode, TallyJobState } from '../domain/types';
 import { esc } from '../domain/xml';
 import { MappingService } from '../mapping/mapping.service';
 import { withCompanyLock } from '../queue/company-lock';
@@ -16,21 +18,22 @@ import { OwnerReaderService, SOURCES } from '../sources/owner-reader.service';
 import { MappingEditDto, SeriesExpectedDto } from './dto/console.dto';
 import { jobRow } from './presenters';
 import { ConsoleReadService } from './console-read.service';
-import { ReadsService } from '../reads/reads.service';
+import { markDirty } from '../pull/day-marks';
 import { ScanService } from '../queue/scan.service';
 
 type Db = Prisma.TransactionClient;
 
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const BANK_MODES: BankMode[] = ['UPI', 'BANK', 'CARD', 'CHEQUE'];
+/** Documents named in one audit line. */
+const AUDIT_DOCS = 50;
 
-/** A real calendar date as YYYY-MM-DD; the start of that Indian business day as an instant. */
-export function istDayStart(date: string | undefined): Date | null {
-  if (!date || !ISO_DATE.test(date)) return null;
-  const check = new Date(`${date}T00:00:00.000Z`);
-  if (Number.isNaN(check.getTime()) || !check.toISOString().startsWith(date)) return null;
-  return new Date(`${date}T00:00:00+05:30`);
+/** A real calendar date as YYYY-MM-DD: the instant that business day starts in the business zone (date.util); else null. */
+export function businessDayStart(date: string | undefined): Date | null {
+  return isRealDate(date) ? startOfBusinessDay(date) : null;
 }
+
+/** A master that is not as it should be in Tally: what a person chooses is kept with the job. */
+const MASTER_CODES: TallyErrorCode[] = ['MASTER_CHANGED', 'MASTER_DIFFERS'];
 
 export function requireNote(note: string | undefined): string {
   const n = (note ?? '').trim();
@@ -53,7 +56,6 @@ export class ConsoleActionsService {
     private readonly owners: OwnerReaderService,
     private readonly audit: TallyAuditService,
     private readonly read: ConsoleReadService,
-    private readonly reads: ReadsService,
     private readonly scan: ScanService,
   ) {}
 
@@ -74,6 +76,21 @@ export class ConsoleActionsService {
     if (!j) throw new NotFoundException({ error: ERROR_CODES.TALLY_JOB_NOT_FOUND, message: `Tally job ${id} not found.` });
     if (!PERSON_STATES.includes(j.state as TallyJobState)) throw new ConflictException({ error: ERROR_CODES.INVALID_STATE, message: `${j.docNo} is not waiting for a person.` });
     return j;
+  }
+
+  /**
+   * A job a person may close with a note: one on the needs-a-person list, or one that waits for something that may never come (a
+   * parent with no job, a document that cannot be built yet) and that Tally has never been sent.
+   */
+  private async closable(db: Db, companyId: string, id: string): Promise<TallyJob> {
+    const j = await db.tallyJob.findFirst({ where: { id, companyId } });
+    const unsent = j?.state === 'HELD' && !j.outcomeUnknown && j.tallyMasterId == null;
+    const waits = unsent && ((!j!.payloadXml && !j!.errorCode) || j!.dependsOn.some((d) => d.startsWith(WAIT_PREFIX)));
+    if (j && waits) return j;
+    // It waits for a job that was withdrawn (D-N10): that one never reaches Tally, so this can only be closed with a note
+    const deps = unsent ? j!.dependsOn.filter((d) => !d.startsWith(WAIT_PREFIX)) : [];
+    if (j && deps.length && (await db.tallyJob.findFirst({ where: { id: { in: deps }, state: 'WITHDRAWN' }, select: { id: true } }))) return j;
+    return this.personJob(db, companyId, id);
   }
 
   private async refresh(db: Db, conn: TallyConnection, now: Date) {
@@ -103,18 +120,18 @@ export class ConsoleActionsService {
     return this.locked(companyId, async (db) => {
       const conn = await this.requireConnection(companyId, db);
       if (!this.connections.agentAlive(conn, now)) return { did: 'WAITING' as const, text: 'No agent connected.' };
+      // Nothing is handed out while one of these holds the company, whoever asks: said, not marked
+      if (conn.breakerAt || conn.heldCode || conn.recheckSince || conn.wrongCompany || conn.backup) return { did: 'WAITING' as const, text: this.connections.healthText(conn, now) ?? 'Nothing can be sent now.' };
       const inFlight = await db.tallyJob.findFirst({ where: { state: 'SENDING', leasedBy: conn.clientId } });
       if (inFlight) return { did: 'WAITING' as const, text: `A job is already in flight: ${inFlight.docNo}.`, jobId: inFlight.id };
       await this.refresh(db, conn, now);
-      const marked = await db.tallyJob.findFirst({ where: { companyId, mode: conn.mode, state: 'QUEUED', sendNow: true }, orderBy: [{ lane: 'asc' }, { seq: 'asc' }] });
+      const marked = await this.queue.markedNext(db, companyId, conn.mode);
       const next = marked ?? (await db.tallyJob.findFirst({ where: { companyId, mode: conn.mode, state: 'QUEUED' }, orderBy: [{ lane: 'asc' }, { seq: 'asc' }] }));
       if (!next) {
-        const stuck = await db.tallyJob.count({ where: { companyId, mode: conn.mode, state: { in: ['HELD', 'FAILED', 'DLQ', 'SENDING'] } } });
+        const stuck = await db.tallyJob.findFirst({ where: { companyId, mode: conn.mode, state: { in: ['HELD', 'FAILED', 'DLQ', 'SENDING'] } }, select: { id: true } });
         return { did: 'NOTHING' as const, text: stuck ? 'Nothing can go yet: see what is held or on the needs-a-person list.' : 'Nothing to send: the queue is empty.' };
       }
       await db.tallyJob.update({ where: { id: next.id }, data: { sendNow: true } });
-      // A regular read follows each Send next (business logic section 10), so a change made in Tally shows soon after
-      await this.reads.requestRegularRead(db, conn);
       return { did: 'LEASED' as const, text: `${next.docNo}: given to the agent.`, jobId: next.id };
     });
   }
@@ -125,32 +142,42 @@ export class ConsoleActionsService {
 
   /**
    * Back in line, attempts and read-back tries reset. Never twice (business logic section 8): a job Tally may hold (its
-   * outcome unknown, or Tally's id known) keeps outcomeUnknown, so the Retry starts with a lookup and never posts again.
+   * outcome unknown, or Tally's id known) keeps outcomeUnknown, so the Retry starts with a lookup and never posts again. One
+   * Tally stopped on may be sent again only now, because a person said so (stopsSeen).
    */
-  private async requeue(db: Db, j: Pick<TallyJob, 'id' | 'outcomeUnknown' | 'tallyMasterId'>, user: RequestUser, text: string, now: Date) {
+  private async requeue(db: Db, j: Pick<TallyJob, 'id' | 'outcomeUnknown' | 'tallyMasterId' | 'stops'>, user: RequestUser, text: string, now: Date) {
     await db.tallyJob.update({
       where: { id: j.id },
       data: {
-        state: 'QUEUED', attempts: 0, readBackTries: 0, outcomeUnknown: j.outcomeUnknown || j.tallyMasterId != null, nextAttemptAt: null, errorCode: null, errorText: null, problem: Prisma.DbNull,
-        leasedBy: null, leasedAt: null, leaseExpiresAt: null, attemptId: null, step: null,
+        state: 'QUEUED', attempts: 0, readBackTries: 0, stopsSeen: j.stops, lostReplies: 0, outcomeUnknown: j.outcomeUnknown || j.tallyMasterId != null, nextAttemptAt: null, errorCode: null, errorText: null,
+        problem: Prisma.DbNull, lookupBy: null, leasedBy: null, leasedAt: null, leaseExpiresAt: null, attemptId: null, step: null,
       },
     });
     await db.tallyAttempt.create({ data: { jobId: j.id, outcome: 'PERSON', text, by: user.id, at: now } });
   }
 
   async retry(companyId: string, user: RequestUser, id: string, now = new Date()) {
-    return this.locked(companyId, async (db) => {
+    const row = await this.locked(companyId, async (db) => {
       const j = await this.personJob(db, companyId, id);
       const conn = await this.requireConnection(companyId, db);
-      await this.requeue(db, j, user, 'Retried by a person.', now);
-      if (!j.payloadXml) {
-        const ctx = await this.queue.context(db, conn, now);
-        await this.queue.rebuild(db, ctx, { ...j, state: 'QUEUED' });
-      }
+      // They saw what Tally holds of it, and chose the app's version: it goes over exactly that
+      const check = (j.masterCheck ?? null) as MasterCheck | null;
+      if (check?.seen && MASTER_CODES.includes(j.errorCode as TallyErrorCode)) await db.tallyJob.update({ where: { id: j.id }, data: { masterCheck: { ...check, over: check.seen, seen: undefined, diffs: undefined } as unknown as Prisma.InputJsonValue } });
+      if (j.payloadXml) await this.requeue(db, j, user, 'Retried by a person.', now);
+      else await this.queue.buildAgain(db, conn, { id: j.id }, { outcome: 'PERSON', text: 'Retried by a person.', by: user.id }, now);
       await this.refresh(db, conn, now);
       await this.audit.log(db, companyId, user, TALLY_AUDIT.RETRY, `${j.docNo}: retried.`, { jobId: j.id, ref: j.ref, docNo: j.docNo });
       return jobRow((await db.tallyJob.findUnique({ where: { id: j.id } }))!);
     });
+    return row.state === 'HELD' ? this.built(companyId, id, now, row) : row;
+  }
+
+  /** What a person's step marked to be built again, built now, the owners read with no lock held; one that cannot be read leaves it to the scan. */
+  private async built<T>(companyId: string, id: string, now: Date, row: T): Promise<T | ReturnType<typeof jobRow>> {
+    const conn = await this.requireConnection(companyId);
+    await this.queue.buildWaiting(this.prisma, conn, now);
+    const j = await this.prisma.tallyJob.findFirst({ where: { id, companyId } });
+    return j ? jobRow(j) : row;
   }
 
   /**
@@ -163,7 +190,10 @@ export class ConsoleActionsService {
   async fix(companyId: string, user: RequestUser, id: string, rawName: string | undefined, now = new Date()) {
     const name = (rawName ?? '').trim();
     if (!name) throw new BadRequestException({ error: ERROR_CODES.NAME_REQUIRED, message: 'Enter the name Tally holds.' });
-    return this.locked(companyId, async (db) => {
+    // The owner's banks, only when a bank is what is asked for, before the lock
+    const asked = await this.prisma.tallyJob.findFirst({ where: { id, companyId }, select: { problem: true } });
+    const base = (asked?.problem as ProblemSubject | null | undefined)?.kind === 'TENDER' ? await this.owners.loadBase(companyId) : null;
+    const res = await this.locked(companyId, async (db) => {
       const j = await this.personJob(db, companyId, id);
       const conn = await this.requireConnection(companyId, db);
       const p = j.problem as unknown as ProblemSubject | null;
@@ -171,8 +201,7 @@ export class ConsoleActionsService {
       let label = p.name;
       let from: string | null = null;
       if (p.kind === 'TENDER') {
-        const base = await this.owners.loadBase(companyId);
-        const bank = [...base.banks.values()].find((b) => b.bank_id === name || b.name === name || b.tally_name === name);
+        const bank = [...(base?.banks.values() ?? [])].find((b) => b.bank_id === name || b.name === name || b.tally_name === name);
         if (!bank) throw new ConflictException({ error: ERROR_CODES.NOT_A_BANK, message: `"${maskBank(name)}" is not on this company's bank list.` });
         const row = await this.mapping.ensure(db, companyId);
         const tenderBanks = { ...this.mapping.toData(row).tenderBanks, [p.id as BankMode]: bank.bank_id };
@@ -195,26 +224,16 @@ export class ConsoleActionsService {
         if (p.kind === 'BANK') label = maskBank(p.name);
       }
       // The fix may free other jobs: anything that failed on the same name, and anything frozen with the old one
-      const same = await db.tallyJob.findMany({ where: { companyId, mode: conn.mode, state: { in: PERSON_STATES }, errorCode: j.errorCode }, orderBy: { seq: 'asc' }, take: 1000 });
-      const needle = from ? `>${esc(from)}<` : null;
-      const frozen = needle
-        ? await db.tallyJob.findMany({ where: { companyId, mode: conn.mode, state: { in: ['QUEUED', 'HELD', 'FAILED', 'DLQ'] }, payloadXml: { contains: needle } }, orderBy: { seq: 'asc' }, take: 1000 })
-        : [];
-      const targets = new Map<string, TallyJob>();
-      for (const o of same) if (JSON.stringify(o.problem) === JSON.stringify(j.problem)) targets.set(o.id, o);
-      for (const o of frozen) targets.set(o.id, o);
-      const ctx = await this.queue.context(db, conn, now);
-      const freed: string[] = [];
-      for (const o of [...targets.values()].sort((a, b) => Number(a.seq - b.seq))) {
-        if (PERSON_STATES.includes(o.state as TallyJobState)) await this.requeue(db, o, user, `Mapping fixed by a person: ${label}.`, now);
-        await this.queue.rebuild(db, ctx, { ...o, state: 'QUEUED' });
-        freed.push(o.docNo);
-      }
-      await this.refresh(db, conn, now);
-      const shown = p.kind === 'BANK' || p.kind === 'TENDER' ? label : `${p.name} → ${name}`;
-      await this.audit.log(db, companyId, user, TALLY_AUDIT.MAPPING_FIXED, `${shown}; ${freed.join(', ') || 'nothing'} back in the queue.`, { jobId: j.id, ref: j.ref, docNo: j.docNo });
+      const why = { outcome: 'PERSON', text: maskDigits(`Mapping fixed by a person: ${label}.`), by: user.id };
+      const freed = await this.queue.buildAgain(db, conn, { state: { in: PERSON_STATES }, errorCode: j.errorCode, problem: { equals: j.problem as Prisma.InputJsonValue } }, why, now);
+      if (from) freed.push(...(await this.queue.buildAgain(db, conn, { payloadXml: { contains: `>${esc(from)}<` } }, why, now)));
+      const shown = p.kind === 'BANK' || p.kind === 'TENDER' ? label : maskDigits(`${p.name} → ${name}`);
+      const many = freed.length > AUDIT_DOCS ? ` and ${freed.length - AUDIT_DOCS} more` : '';
+      await this.audit.log(db, companyId, user, TALLY_AUDIT.MAPPING_FIXED, `${shown}; ${freed.slice(0, AUDIT_DOCS).join(', ') || 'nothing'}${many} back in the queue.`, { jobId: j.id, ref: j.ref, docNo: j.docNo });
       return { freed };
     });
+    await this.queue.buildWaiting(this.prisma, await this.requireConnection(companyId), now);
+    return res;
   }
 
   /**
@@ -222,7 +241,7 @@ export class ConsoleActionsService {
    * no list has been read yet, so the name is taken and checked at the next read.
    */
   private async renameInTally(db: Db, companyId: string, type: 'LEDGER' | 'STOCKITEM', name: string): Promise<boolean> {
-    const known = await db.tallyMasterName.count({ where: { companyId, type } });
+    const known = await db.tallyMasterName.findFirst({ where: { companyId, type }, select: { name: true } });
     if (!known) return false;
     const hit = await db.tallyMasterName.findUnique({ where: { companyId_type_name: { companyId, type, name } } });
     if (!hit) throw new ConflictException({ error: ERROR_CODES.NOT_IN_TALLY, message: `Tally has no "${name}".` });
@@ -241,10 +260,15 @@ export class ConsoleActionsService {
   async resolve(companyId: string, user: RequestUser, id: string, rawNote: string | undefined, now = new Date()) {
     const note = requireNote(rawNote);
     return this.locked(companyId, async (db) => {
-      const j = await this.personJob(db, companyId, id);
+      const j = await this.closable(db, companyId, id);
       const conn = await this.requireConnection(companyId, db);
-      await db.tallyJob.update({ where: { id: j.id }, data: { state: 'RESOLVED', leasedBy: null, leasedAt: null, leaseExpiresAt: null, step: null, attemptId: null } });
+      // A ledger or item left as Tally holds it: that is what was agreed on, from now on
+      const check = (j.masterCheck ?? null) as MasterCheck | null;
+      const kept = check?.seen && MASTER_CODES.includes(j.errorCode as TallyErrorCode) ? { ...check, accepted: check.seen } : null;
+      await db.tallyJob.update({ where: { id: j.id }, data: { state: 'RESOLVED', resolvedNote: note, heldReason: null, ...(kept ? { masterCheck: kept as unknown as Prisma.InputJsonValue } : {}), leasedBy: null, leasedAt: null, leaseExpiresAt: null, step: null, attemptId: null } });
       await db.tallyAttempt.create({ data: { jobId: j.id, outcome: 'PERSON', code: j.errorCode, text: `Resolved with a note: ${note}`, by: user.id, at: now } });
+      // The app still holds the document: its day is counted with it
+      if (j.lane === 'VOUCHER') await markDirty(db, companyId, j.mode, [j.docDate]);
       if (j.action === 'CREATE') await this.queue.advanceSeriesFast(db, companyId, j.mode, j.seriesKey, j.seriesFy);
       await this.refresh(db, conn, now);
       await this.audit.log(db, companyId, user, TALLY_AUDIT.JOB_RESOLVED, `${j.docNo}: resolved with a note, not sent: ${note}`, { jobId: j.id, ref: j.ref, docNo: j.docNo });
@@ -263,7 +287,7 @@ export class ConsoleActionsService {
    * bills never go: their views leave them out.
    */
   async setSyncStart(companyId: string, user: RequestUser, date: string | undefined, now = new Date()) {
-    const start = istDayStart(date);
+    const start = businessDayStart(date);
     if (!start) throw new BadRequestException({ error: ERROR_CODES.DATE, message: 'Choose a date.' });
     const conn = await this.requireConnection(companyId);
     let queuedOlder = 0;
@@ -329,10 +353,12 @@ export class ConsoleActionsService {
     if (body.backupWindows !== undefined && (!Array.isArray(body.backupWindows) || body.backupWindows.length > 10 || body.backupWindows.some((w) => !time.test(w?.from ?? '') || !time.test(w?.to ?? '')))) {
       throw new BadRequestException({ error: ERROR_CODES.VALIDATION_FAILED, message: 'backupWindows must be a list of { from: "HH:MM", to: "HH:MM" } in Indian time.' });
     }
-    if (body.priceUdf !== undefined && (typeof body.priceUdf !== 'object' || (body.priceUdf.index !== undefined && !Number.isInteger(body.priceUdf.index)))) {
-      throw new BadRequestException({ error: ERROR_CODES.VALIDATION_FAILED, message: 'priceUdf must be { tag, index, lulu }.' });
+    // The text a level carries is the level's own (inventory)
+    const udf = body.priceUdf as Record<string, unknown> | undefined;
+    if (udf !== undefined && (Object.keys(udf).some((k) => k !== 'tag' && k !== 'index') || (udf.tag !== undefined && !(typeof udf.tag === 'string' && /^[A-Za-z0-9_]{1,60}$/.test(udf.tag))) || (udf.index !== undefined && !Number.isInteger(udf.index)))) {
+      throw new BadRequestException({ error: ERROR_CODES.VALIDATION_FAILED, message: 'priceUdf must be { tag, index }.' });
     }
-    return this.locked(companyId, async (db) => {
+    const view = await this.locked(companyId, async (db) => {
       for (const [k, v] of Object.entries(ledgers ?? {})) await this.checkIfKnown(db, companyId, 'LEDGER', v, `ledgers.${k}`);
       for (const [k, v] of Object.entries(voucherTypes ?? {})) await this.checkIfKnown(db, companyId, 'VOUCHERTYPE', v, `voucherTypes.${k}`);
       for (const u of body.units ?? []) await this.checkIfKnown(db, companyId, 'UNIT', u.name, 'units');
@@ -353,27 +379,49 @@ export class ConsoleActionsService {
         }
       }
       if (body.sendSalesCancel !== undefined) data.sendSalesCancel = body.sendSalesCancel;
+      if (body.typeCheck !== undefined) data.typeCheck = body.typeCheck;
+      if (body.tallyCompany !== undefined && body.tallyCompany.trim() !== cur.tallyCompany) data.tallyCompany = await this.moveCompany(db, companyId, body, cur.tallyCompany);
       await db.tallyMapping.update({ where: { companyId }, data });
       const fields = Object.keys(data).filter((k) => k !== 'updatedBy');
       await this.audit.log(db, companyId, user, TALLY_AUDIT.MAPPING_FIXED, `Tally mapping changed: ${fields.join(', ') || 'nothing'}.`);
       const conn = await this.connections.active(companyId, db);
-      if (conn && body.units) {
-        // Jobs that waited only for a unit go again with the units as now set
-        try {
-          const ctx = await this.queue.context(db, conn, new Date());
-          await this.queue.requeueCode(db, ctx, 'UNKNOWN_UNIT', 'The units were changed by a person: in line again.');
-        } catch {
-          // An owner that cannot be read: those jobs wait for Retry or the next master list, the edit itself stands
-        }
-      }
+      // Jobs that waited only for a unit go again with the units as now set
+      if (conn && body.units) await this.queue.requeueCode(db, conn, 'UNKNOWN_UNIT', 'The units were changed by a person: in line again.', new Date());
       if (conn) await this.queue.refreshHolds(db, conn, this.mapping.toData((await db.tallyMapping.findUnique({ where: { companyId } }))!), new Date());
       return this.read.mappingView(companyId);
     });
+    const conn = body.units ? await this.connections.active(companyId) : null;
+    if (conn) await this.queue.buildWaiting(this.prisma, conn, new Date());
+    return view;
+  }
+
+  /**
+   * The Tally company vouchers post to (P6 M8). It moves where they go, so it is confirmed by the caller and refused while any
+   * voucher waits to go. The other company's ids and counters are its own: a new epoch begins, and the agent's next hello must
+   * find that company open before anything is sent.
+   */
+  private async moveCompany(db: Db, companyId: string, body: MappingEditDto, from: string): Promise<string> {
+    const name = body.tallyCompany!.trim();
+    if (!name) throw new BadRequestException({ error: ERROR_CODES.VALIDATION_FAILED, message: 'tallyCompany cannot be empty.' });
+    if (body.confirmTallyCompany !== name) throw new BadRequestException({ error: ERROR_CODES.TALLY_COMPANY_CONFIRM, message: `Vouchers will post to "${name}" instead of "${from}": repeat the name in confirmTallyCompany to go on.` });
+    const conn = await this.connections.active(companyId, db);
+    const waiting = await db.tallyJob.findFirst({ where: { companyId, ...(conn ? { mode: conn.mode } : {}), lane: 'VOUCHER', state: { in: ['QUEUED', 'HELD', 'SENDING', 'FAILED'] } }, select: { id: true } });
+    if (waiting) throw new ConflictException({ error: ERROR_CODES.TALLY_QUEUE_NOT_EMPTY, message: 'Vouchers are waiting to go to Tally: change the company when the queue is empty.' });
+    if (conn) {
+      await db.tallyConnection.update({
+        where: { id: conn.id },
+        data: { tallyCompanyName: name, tallyCompanyGuid: null, epoch: conn.epoch + 1, epochFloor: null, vchCounter: null, mstCounter: null, changeFloor: null, deletionsTo: null, deletionsFrom: null, deletionsUpTo: null, priorToCheck: false, counterAt: null, openAt: null, counterSaidAt: null, noCounterSince: null, hiddenFrom: null, hiddenTo: null, hiddenSince: null, hiddenUntil: null, hiddenAlertedAt: null, companyOpen: false, wrongCompany: false },
+      });
+      await db.tallyWantedBody.deleteMany({ where: { companyId, mode: conn.mode } });
+      // What was asked of the other company answers nothing now
+      await db.tallyReadRequest.updateMany({ where: { companyId, mode: conn.mode, state: { in: ['PENDING', 'LEASED'] } }, data: { state: 'FAILED', error: 'The Tally company was changed since this was asked.', doneAt: new Date(), stagedAt: new Date() } });
+    }
+    return name;
   }
 
   /** Only when Tally's master list is known: a mapping name Tally does not hold is refused. */
   private async checkIfKnown(db: Db, companyId: string, type: 'LEDGER' | 'VOUCHERTYPE' | 'UNIT', name: string, field: string) {
-    const known = await db.tallyMasterName.count({ where: { companyId, type } });
+    const known = await db.tallyMasterName.findFirst({ where: { companyId, type }, select: { name: true } });
     if (!known) return;
     const hit = await db.tallyMasterName.findUnique({ where: { companyId_type_name: { companyId, type, name } } });
     if (!hit) throw new ConflictException({ error: ERROR_CODES.NOT_IN_TALLY, message: `Tally has no "${name}".`, details: { field } });

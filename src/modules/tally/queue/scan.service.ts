@@ -1,13 +1,17 @@
 import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, TallyConnection } from '@prisma/client';
+import { Prisma, TallyConnection, TallyJob } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
-import { istDate, istMinutes, refOf } from '../domain/rules';
+import { wallClock } from '../../../common/utils/date.util';
+import { isTransientJobError, jobErrorCode } from '../../../common/jobs/job-runner';
+import { AlertsService } from '../alerts/alerts.service';
+import { parseRef, refOf, VIEW_ROUNDS } from '../domain/rules';
+import { buildFor } from '../domain/vouchers';
 import type { AnyDoc, CustomerRow, TallyJobKind } from '../domain/types';
 import { JobSource, OwnerReaderService, PAGE, SOURCES, sourceOf } from '../sources/owner-reader.service';
 import { LockOptions, withCompanyLock } from './company-lock';
-import { LatestJob, QueueContext, QueueService } from './queue.service';
+import { LatestJob, QueueContext, QueueService, UNBUILT_PAGES } from './queue.service';
 import { NightlyService } from '../console/nightly.service';
 import { ReadsService } from '../reads/reads.service';
 import { GroupWriteBackService } from '../writeback/group-write-back.service';
@@ -31,6 +35,8 @@ const PAGE_LOCK: LockOptions = { wait: true, timeoutMs: 60_000, lockTimeoutMs: 1
 const TAIL_LOCK: LockOptions = { wait: true, timeoutMs: 120_000, lockTimeoutMs: 10_000 };
 /** The tag of a sweep the sync start moving back asked for; a 02:30 sweep's tag is its Indian date. */
 const NOW_TAG = 'now';
+/** Documents an event may queue in one call (queueNow): the consumer cuts what it gathered into calls of this many. */
+export const EVENT_IDS = 100;
 
 /** A page's rows that need a job, with what was read for them before the lock. */
 interface PagePlan {
@@ -48,13 +54,26 @@ interface SweepCursor {
   sweepAfterId: string;
 }
 
-/** One round: its lease token, whether it is a sweep, and when it last renewed the lease. */
+/** One round: its lease token, whether it is a sweep, when it last renewed the lease, and what of the owners it could not read. */
 interface Round {
   conn: TallyConnection;
   token: string;
   sweep: boolean;
   renewedAt: number;
+  /** Views skipped whole, by the code of the failure; and documents that could not be read or queued, by view. */
+  skipped: Map<TallyJobKind, string>;
+  bad: Map<TallyJobKind, { code: string; ids: string[] }>;
+  /** Documents set aside since the last one that could be read. */
+  streak: number;
+  visited: Set<string>;
 }
+
+/** What is kept of a view not read whole (tally_scan_states.viewFails), by its kind; '#round' for a round that failed as a whole. */
+interface ViewFail { since: string; rounds: number; code: string; rows: string[]; alertedAt: string | null }
+const ROUND = '#round';
+/** Documents in a row that cannot be read before the view counts as unreadable, and how many of them are named. */
+const MAX_BAD = 10;
+const ROWS_KEPT = 20;
 
 /** The round no longer holds its company (its lease passed and another round took it): it stops without writing more. */
 class LeaseLost extends Error {
@@ -63,8 +82,12 @@ class LeaseLost extends Error {
   }
 }
 
-/** An owner's view could not be read: that view is skipped for this round, as before. */
-class OwnerUnreadable extends Error {}
+/** An owner's view could not be read: that view is skipped for this round, and said (viewFails). */
+class OwnerUnreadable extends Error {
+  constructor(message: string, readonly code: string) {
+    super(message);
+  }
+}
 
 /**
  * Finding documents (business logic section 1). The demo queues a job inside every save; the ERP's owners cannot, so this
@@ -78,8 +101,10 @@ class OwnerUnreadable extends Error {}
  * steps are never kept waiting behind a cross-database read. A round holds a lease on its company (tally_scan_states), so a
  * second pod skips the round instead of scanning the same company; a sweep records its position with each page, in the
  * same transaction, and resumes from there after a stop instead of starting again.
- * Each round also asks for the regular read (every minute while the agent is connected) and the daily master list,
- * parses uploads a stopped pod left behind, and retries customer group write-backs. Events are not needed for correctness:
+ * A view that cannot be read, or a document in it, holds up no other: it is counted by view, shown with freshness, alerted after
+ * some rounds, and a sweep that missed a view goes on with it until then. Nothing is skipped silently.
+ * Each round also looks whether Tally's counter is past what was read, asks for the daily names and voucher types, works the
+ * pull's cursors, reads uploads a stopped pod left behind, and retries customer group write-backs. Events are not needed for correctness:
  * many changes send none, and most document tables have no updatedAt (no master view has one either, so every round still
  * compares every master, outside the lock).
  */
@@ -101,6 +126,7 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly nightly: NightlyService,
     private readonly reads: ReadsService,
     private readonly writeBack: GroupWriteBackService,
+    private readonly alerts: AlertsService,
   ) {
     this.enabled = config.get<string>('TALLY_SCAN_ENABLED', 'true') !== 'false';
     this.everyMs = Number(config.get<string>('TALLY_SCAN_EVERY_MS', '60000'));
@@ -124,21 +150,22 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
     if (this.running) return;
     this.running = true;
     try {
-      await this.nightly.expire(now);
+      await this.background('late night checks', () => this.nightly.expire(now));
       // Uploads a stopped pod left unparsed, nightly runs whose exports are all in, and group write-backs still to make
       await this.background('reads', () => this.reads.sweep(now));
       await this.background('group write-back', () => this.writeBack.flush());
-      const conns = await this.prisma.tallyConnection.findMany({ where: { status: 'ACTIVE' }, take: 20 });
+      const conns = await this.prisma.tallyConnection.findMany({ where: { status: 'ACTIVE' }, orderBy: { companyId: 'asc' }, take: 20 });
       for (const conn of conns) {
-        const today = istDate(now);
+        // The business zone's clock (date.util wallClock): its date tags the day's sweep, its minutes decide when it starts
+        const { date: today, minutes } = wallClock(undefined, now);
         const state = await this.prisma.tallyScanState.findUnique({ where: { companyId_mode: { companyId: conn.companyId, mode: conn.mode } } });
         // A sweep a person asked for and not finished goes first; the 02:30 sweep once a day, resumed until it finishes
-        const scheduled = istMinutes(now) >= this.sweepAfterMinutes && state?.scheduledDoneDay !== today;
+        const scheduled = minutes >= this.sweepAfterMinutes && state?.scheduledDoneDay !== today;
         const tag = state?.sweepNow ? NOW_TAG : scheduled ? today : null;
         const finished = await this.run(conn, tag ? 'SWEEP' : 'SCAN', now, { tag: tag ?? undefined });
         // The nightly check follows the 02:30 sweep, once per company and day across pods (business logic section 12)
         if (finished && tag === today) await this.background('nightly check', () => this.nightly.startScheduled(conn, now));
-        // The regular read every minute while the agent is connected, the master list daily (business logic section 10)
+        // Changes in Tally not read yet, names and voucher types daily, and the pull's work (P4 section 5)
         await this.background('read requests', () => this.reads.schedule(conn, now));
       }
     } catch (err) {
@@ -175,15 +202,40 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
       const msg = (err as Error).message;
       if (this.lastError.get(conn.companyId) !== msg) this.logger.warn(`Tally ${kind.toLowerCase()} of ${conn.companyId} failed: ${msg}`);
       this.lastError.set(conn.companyId, msg);
+      if (!(err instanceof LeaseLost)) await this.tell(conn, new Map([[ROUND, { code: jobErrorCode(err), ids: [] }]]), new Set([ROUND]), now).catch(() => undefined);
       return false;
     }
+  }
+
+  /**
+   * What this round could not read or queue, kept by view with since when and for how many rounds; a view read whole is dropped, one
+   * not visited stays. The house alert once a view, after VIEW_ROUNDS. Codes and document ids only. Returns the views alerted.
+   */
+  private async tell(conn: TallyConnection, fails: Map<string, { code: string; ids: string[] }>, visited: Set<string>, now: Date): Promise<Set<string>> {
+    const where = { companyId_mode: { companyId: conn.companyId, mode: conn.mode } };
+    // Nothing failed, and nothing had: the usual round
+    if (!fails.size && !Object.keys(((await this.prisma.tallyScanState.findUnique({ where, select: { viewFails: true } }))?.viewFails ?? {}) as object).length) return new Set();
+    return this.prisma.$transaction(async (db) => {
+      const before = ((await db.tallyScanState.findUnique({ where, select: { viewFails: true } }))?.viewFails ?? {}) as unknown as Record<string, ViewFail>;
+      const after: Record<string, ViewFail> = {};
+      for (const [view, f] of Object.entries(before)) if (!visited.has(view)) after[view] = f;
+      for (const [view, f] of fails) {
+        const b = before[view];
+        after[view] = { since: b?.since ?? now.toISOString(), rounds: (b?.rounds ?? 0) + 1, code: f.code, rows: f.ids.slice(0, ROWS_KEPT), alertedAt: b?.alertedAt ?? null };
+        if (after[view].rounds < VIEW_ROUNDS || after[view].alertedAt) continue;
+        after[view].alertedAt = now.toISOString();
+        await this.alerts.unread(db, conn.companyId, conn.mode, view, after[view].rounds, f.code, now);
+      }
+      if (Object.keys(before).length || Object.keys(after).length) await db.tallyScanState.updateMany({ where: { companyId: conn.companyId, mode: conn.mode }, data: { viewFails: after as unknown as Prisma.InputJsonValue } });
+      return new Set(Object.entries(after).filter(([, f]) => f.alertedAt).map(([view]) => view));
+    });
   }
 
   /** The round itself; throws on a failure (run() logs it). False when the company's lease is held by another round. */
   async round(conn: TallyConnection, kind: 'SCAN' | 'SWEEP', now = new Date(), opts: { wait?: boolean; tag?: string } = {}): Promise<boolean> {
     const sweep = kind === 'SWEEP';
     const tag = opts.tag ?? NOW_TAG;
-    const r: Round = { conn, token: randomUUID(), sweep, renewedAt: Date.now() };
+    const r: Round = { conn, token: randomUUID(), sweep, renewedAt: Date.now(), skipped: new Map(), bad: new Map(), streak: 0, visited: new Set([ROUND]) };
     if (!(await this.claim(r, !!opts.wait))) {
       if (sweep && tag === NOW_TAG) await this.prisma.tallyScanState.updateMany({ where: { companyId: conn.companyId, mode: conn.mode }, data: { sweepNow: true } });
       return false;
@@ -204,23 +256,27 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
       const first = start ? ORDER.indexOf(start.sweepKind) : 0;
       for (const k of ORDER.slice(Math.max(first, 0))) {
         const after = start && k === start.sweepKind ? start : null;
+        r.visited.add(k);
         try {
           if ((MASTER_KINDS as TallyJobKind[]).includes(k)) await this.scanMasters(ctx, r, k as MasterKind, after?.sweepAfterId ?? '');
           else await this.scanSource(ctx, r, k, from, after?.sweepAfterAt ? { at: after.sweepAfterAt, id: after.sweepAfterId } : null);
         } catch (err) {
-          if (!(err instanceof OwnerUnreadable)) throw err;
-          // An owner that cannot be read is skipped for this round; the next round reads it again
-          this.logger.warn(`Tally scan of ${conn.companyId} skipped ${sourceOf(k).view}: ${err.message}`);
+          if (err instanceof LeaseLost) throw err;
+          // A view that cannot be read, or whose documents cannot be queued, is skipped for this round; the next one tries it again
+          r.skipped.set(k, err instanceof OwnerUnreadable ? err.code : jobErrorCode(err));
+          this.logger.warn(`Tally scan of ${conn.companyId} skipped ${sourceOf(k).view}: ${err instanceof OwnerUnreadable ? err.message : jobErrorCode(err)}`);
         }
       }
       await this.tail(ctx, r, now);
-      if (sweep) {
-        await this.renew(r, {
-          sweepKind: null, sweepAfterAt: null, sweepAfterId: null, sweepDoneAt: new Date(),
-          ...(tag === NOW_TAG ? { sweepNow: false } : { scheduledDoneDay: tag }),
-        });
-      }
-      return true;
+      const alerted = await this.tell(conn, new Map<string, { code: string; ids: string[] }>([...r.bad, ...[...r.skipped].map(([k, code]) => [k, { code, ids: r.bad.get(k)?.ids ?? [] }] as [string, { code: string; ids: string[] }])]), r.visited, now);
+      if (!sweep) return true;
+      // A view it missed is done on the next rounds, until it is read or people have been told
+      const again = [...r.skipped.keys()].find((k) => !alerted.has(k));
+      await this.renew(r, again ? { sweepKind: again, sweepAfterAt: null, sweepAfterId: null } : {
+        sweepKind: null, sweepAfterAt: null, sweepAfterId: null, sweepDoneAt: new Date(),
+        ...(tag === NOW_TAG ? { sweepNow: false } : { scheduledDoneDay: tag }),
+      });
+      return !again;
     } finally {
       await this.prisma.tallyScanState.updateMany({ where: { companyId: conn.companyId, mode: conn.mode, leaseToken: r.token }, data: { leaseToken: null, leaseUntil: null } });
     }
@@ -258,8 +314,8 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
   }
 
   /** After a page: the sweep's position (in the page's own transaction when it had one), else the lease when it is due. */
-  private async progress(r: Round, cursor: SweepCursor, db?: Db) {
-    if (r.sweep) await this.renew(r, cursor, db);
+  private async progress(r: Round, cursor: SweepCursor | null, db?: Db) {
+    if (r.sweep && cursor) await this.renew(r, cursor, db);
     else if (db || Date.now() - r.renewedAt > RENEW_AFTER_MS) await this.renew(r, {}, db);
   }
 
@@ -271,11 +327,11 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
   private async scanSource(ctx: QueueContext, r: Round, kind: TallyJobKind, from: Date, after: { at: Date; id: string } | null) {
     const { idCol } = sourceOf(kind);
     for (;;) {
-      const { rows, plan } = await this.read(ctx, kind, () => this.owners.headerPage(kind, ctx.conn.companyId, from, after));
+      const { rows, plan } = await this.read(ctx, r, kind, () => this.owners.headerPage(kind, ctx.conn.companyId, from, after));
       if (!rows.length) break;
       const last = rows[rows.length - 1];
       after = { at: last.at, id: last[idCol] };
-      await this.applyPage(ctx, r, plan, { sweepKind: kind, sweepAfterAt: after.at, sweepAfterId: after.id });
+      await this.applyRows(ctx, r, plan, { sweepKind: kind, sweepAfterAt: after.at, sweepAfterId: after.id });
       if (rows.length < PAGE) break;
     }
   }
@@ -288,21 +344,69 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
   private async scanMasters(ctx: QueueContext, r: Round, kind: MasterKind, afterId: string) {
     const { idCol } = sourceOf(kind);
     for (;;) {
-      const { rows, plan } = await this.read(ctx, kind, () => this.owners.mastersPage(kind, ctx.conn.companyId, afterId));
+      const { rows, plan } = await this.read(ctx, r, kind, () => this.owners.mastersPage(kind, ctx.conn.companyId, afterId));
       if (!rows.length) break;
       afterId = rows[rows.length - 1][idCol];
-      await this.applyPage(ctx, r, plan, { sweepKind: kind, sweepAfterAt: null, sweepAfterId: afterId });
+      await this.applyRows(ctx, r, plan, { sweepKind: kind, sweepAfterAt: null, sweepAfterId: afterId });
       if (rows.length < PAGE) break;
     }
   }
 
-  /** A page from the owner and its plan, all read with no lock. An owner failure skips the view (OwnerUnreadable). */
-  private async read(ctx: QueueContext, kind: TallyJobKind, page: () => Promise<any[]>): Promise<{ rows: any[]; plan: PagePlan | null }> {
+  /**
+   * A page from the owner and its plan, all read with no lock. An owner failure skips the view (OwnerUnreadable). One document whose
+   * details cannot be read is set aside and said, and the rest of its page goes on.
+   */
+  private async read(ctx: QueueContext, r: Round, kind: TallyJobKind, page: () => Promise<any[]>): Promise<{ rows: any[]; plan: PagePlan | null }> {
+    let rows: any[];
     try {
-      const rows = await page();
-      return { rows, plan: rows.length ? await this.plan(ctx, kind, rows) : null };
+      rows = await page();
     } catch (err) {
-      throw new OwnerUnreadable((err as Error).message);
+      throw new OwnerUnreadable((err as Error).message, jobErrorCode(err));
+    }
+    ctx.parents = new Map();
+    return { rows, plan: rows.length ? await this.planRows(ctx, r, kind, rows) : null };
+  }
+
+  private async planRows(ctx: QueueContext, r: Round, kind: TallyJobKind, rows: any[]): Promise<PagePlan | null> {
+    try {
+      const plan = await this.plan(ctx, kind, rows);
+      r.streak = 0;
+      return plan;
+    } catch (err) {
+      if (rows.length === 1) {
+        this.setAside(r, kind, rows[0][sourceOf(kind).idCol], err);
+        return null;
+      }
+      const half = Math.ceil(rows.length / 2);
+      const a = await this.planRows(ctx, r, kind, rows.slice(0, half));
+      const b = await this.planRows(ctx, r, kind, rows.slice(half));
+      if (!a || !b) return a ?? b;
+      return { kind, rows: [...a.rows, ...b.rows], sources: [...a.sources, ...b.sources], docs: new Map([...a.docs, ...b.docs]), baselines: new Map([...a.baselines, ...b.baselines]) };
+    }
+  }
+
+  /** One document that could not be read or queued. Some in a row, and it is the view that cannot be read. */
+  private setAside(r: Round, kind: TallyJobKind, id: string, err: unknown) {
+    const bad = r.bad.get(kind) ?? { code: jobErrorCode(err), ids: [] };
+    bad.ids.push(String(id));
+    r.bad.set(kind, bad);
+    if (++r.streak >= MAX_BAD) throw new OwnerUnreadable((err as Error).message, jobErrorCode(err));
+  }
+
+  /** A page under the lock; one document that cannot be queued is set aside, found by halves, and the rest is. */
+  private async applyRows(ctx: QueueContext, r: Round, plan: PagePlan | null, cursor: SweepCursor | null): Promise<void> {
+    try {
+      await this.applyPage(ctx, r, plan, cursor);
+      r.streak = 0;
+    } catch (err) {
+      if (!plan || err instanceof LeaseLost || isTransientJobError(err)) throw err;
+      if (plan.rows.length === 1) {
+        this.setAside(r, plan.kind, plan.sources[0].docId, err);
+        return this.progress(r, cursor);
+      }
+      const half = Math.ceil(plan.rows.length / 2);
+      await this.applyRows(ctx, r, { ...plan, rows: plan.rows.slice(0, half), sources: plan.sources.slice(0, half) }, null);
+      await this.applyRows(ctx, r, { ...plan, rows: plan.rows.slice(half), sources: plan.sources.slice(half) }, cursor);
     }
   }
 
@@ -321,6 +425,7 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
     const todo = this.decideRows(ctx, kind, rows, sources, latest, baselines);
     if (!todo.length) return null;
     const docs = await this.owners.loadDocs(ctx.book, kind, todo.map((t) => t.row));
+    await this.queue.readParents(ctx, todo.map((t) => ({ doc: docs.get(t.src.docId), action: t.action })));
     return { kind, rows: todo.map((t) => t.row), sources: todo.map((t) => t.src), docs, baselines };
   }
 
@@ -330,7 +435,7 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
    * with the details read in the first pass. A row the first pass skipped is never created here (its details were not read):
    * the next round sees it. A sweep's position is saved in the same transaction.
    */
-  private async applyPage(ctx: QueueContext, r: Round, plan: PagePlan | null, cursor: SweepCursor) {
+  private async applyPage(ctx: QueueContext, r: Round, plan: PagePlan | null, cursor: SweepCursor | null) {
     if (!plan) return this.progress(r, cursor);
     const { companyId } = ctx.conn;
     const res = await withCompanyLock(this.prisma, companyId, async (db) => {
@@ -356,8 +461,8 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
       // A document brought in from Tally is linked whatever its date (demo syncOutbox: `s.at < start && !s.origin`)
       if (!preBaseline && src.at < ctx.conn.syncStart && src.tallyMasterId == null) continue;
       if (kind === 'STOCK_ITEM' && preBaseline) continue;
-      // A customer whose owner change was taken back while its alteration waits: superseded at the end of the round
-      // (demo syncOutbox), never replaced by another alteration
+      // A customer whose change was taken back (or changed again) while its alteration waits: superseded at the end of the
+      // round (demo syncOutbox, findTakenBack), never replaced by another alteration here; the next round queues afresh
       if (kind === 'LEDGER_CUSTOMER' && !rows[i].tally_group_pending && prev?.action === 'ALTER' && (prev.state === 'QUEUED' || prev.state === 'HELD')) continue;
       const action = this.queue.decide(src, prev, { preBaseline: preBaseline && !prev, baselineKey: baselines.get(ref) ?? null });
       if (action) todo.push({ src, row: rows[i], action });
@@ -374,15 +479,89 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
     const older = sources.filter((s) => s.at <= ctx.conn.baselineAt);
     if (!older.length) return new Map();
     const refs = older.map((s) => refOf(s.kind, s.docId));
-    const rows = await db.tallyMasterBaseline.findMany({ where: { companyId: ctx.conn.companyId, ref: { in: refs } } });
+    const rows = await db.tallyMasterBaseline.findMany({ where: { companyId: ctx.conn.companyId, ref: { in: refs } }, take: refs.length });
     const out = new Map(rows.map((r) => [r.ref, r.key]));
     const missing = older.filter((s) => !out.has(refOf(s.kind, s.docId)));
     if (missing.length) {
       await db.tallyMasterBaseline.createMany({ data: missing.map((s) => ({ companyId: ctx.conn.companyId, ref: refOf(s.kind, s.docId), key: s.key, recordedAt: ctx.now })), skipDuplicates: true });
-      const stored = await db.tallyMasterBaseline.findMany({ where: { companyId: ctx.conn.companyId, ref: { in: missing.map((s) => refOf(s.kind, s.docId)) } } });
+      const stored = await db.tallyMasterBaseline.findMany({ where: { companyId: ctx.conn.companyId, ref: { in: missing.map((s) => refOf(s.kind, s.docId)) } }, take: missing.length });
       for (const s of stored) out.set(s.ref, s.key);
     }
     return out;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Documents an owner's event named (D-N5): the round's own steps, for these documents only
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Documents an owner's event says are ready (events.consumer.ts), queued now instead of at the next round, by the round's own steps
+   * and nothing else: read from their view by id with no lock (headersByIds, plan), then decided again against the latest jobs and made
+   * under the company's lock (decideRows, createFor), so a job a round or another pod made meanwhile is never made twice. The masters
+   * they need that have no job yet go first, as in a round, so a sale for a new customer does not reach Tally before its ledger. The
+   * holds of what was made are worked out in the same transaction (refreshAfter: what it waits for, its series), so nothing goes out of
+   * order before the round's tail. At most EVENT_IDS documents a call; the round is the safety net for anything an event missed.
+   * Returns the jobs made or withdrawn.
+   */
+  async queueNow(companyId: string, kind: TallyJobKind, docIds: string[], now = new Date()): Promise<number> {
+    const ids = [...new Set(docIds.filter((d) => typeof d === 'string' && d.length > 0 && d.length <= 100))].slice(0, EVENT_IDS);
+    if (!ids.length || (MASTER_KINDS as TallyJobKind[]).includes(kind)) return 0;
+    const conn = await this.prisma.tallyConnection.findFirst({ where: { companyId, status: 'ACTIVE' } });
+    if (!conn) return 0;
+    const ctx = await this.queue.context(this.prisma, conn, now, { stamp: true });
+    const rows = await this.owners.headersByIds(kind, companyId, ids);
+    if (!rows.length) return 0;
+    ctx.parents = new Map();
+    const plan = await this.plan(ctx, kind, rows);
+    if (!plan) return 0;
+    const masters = await this.mastersFirst(ctx, plan);
+    const res = await withCompanyLock(this.prisma, companyId, async (db) => {
+      await this.queue.refreshContext(db, ctx);
+      const touched: Pick<TallyJob, 'id' | 'seriesKey' | 'seriesFy' | 'state' | 'action'>[] = [];
+      for (const p of [...masters, plan]) {
+        await this.queue.loadLatest(db, ctx, p.sources.map((s) => refOf(s.kind, s.docId)));
+        for (const t of this.decideRows(ctx, p.kind, p.rows, p.sources, ctx.latest, p.baselines)) {
+          const job = await this.queue.createFor(db, ctx, t.src, t.action, p.docs.get(t.src.docId) ?? null);
+          if (job) touched.push(job);
+          // A cancel that withdrew its CREATE (D-N10) made no job: what waited for that CREATE, and its series, are looked at again
+          const latest = ctx.latest.get(refOf(t.src.kind, t.src.docId));
+          if (!job && t.action === 'CANCEL' && latest?.state === 'WITHDRAWN') touched.push({ id: latest.id, seriesKey: null, seriesFy: null, state: 'WITHDRAWN', action: 'CREATE' });
+        }
+      }
+      if (!touched.length) return 0;
+      const fresh = (await db.tallyConnection.findUnique({ where: { id: conn.id } })) ?? conn;
+      for (const j of touched) {
+        const full = j.state === 'WITHDRAWN' ? await db.tallyJob.findUnique({ where: { id: j.id }, select: { id: true, seriesKey: true, seriesFy: true, state: true, action: true } }) : j;
+        if (full) await this.queue.refreshAfter(db, fresh, ctx.book.mapping, full, now);
+      }
+      return touched.length;
+    }, PAGE_LOCK);
+    if (!res.ran) throw new Error('company lock not taken');
+    return res.value;
+  }
+
+  /** The plans of the masters these documents need that have no job yet, read with no lock, in a round's order (customers, suppliers, items). */
+  private async mastersFirst(ctx: QueueContext, plan: PagePlan): Promise<PagePlan[]> {
+    const refs = new Set<string>();
+    for (const src of plan.sources) {
+      const doc = plan.docs.get(src.docId);
+      if (!doc) continue;
+      try {
+        for (const m of buildFor(ctx.book, doc, 'CREATE')?.masters ?? []) refs.add(m);
+      } catch {
+        // What cannot be built says so when its job is made
+      }
+    }
+    const latest = await this.queue.readLatest(this.prisma, ctx.conn, [...refs]);
+    const plans: PagePlan[] = [];
+    for (const kind of MASTER_KINDS) {
+      const ids = [...refs].filter((r) => !latest.has(r)).map(parseRef).filter((r): r is NonNullable<typeof r> => !!r && r.kind === kind).map((r) => r.docId).slice(0, EVENT_IDS);
+      if (!ids.length) continue;
+      const rows = await this.owners.headersByIds(kind, ctx.conn.companyId, ids);
+      const p = rows.length ? await this.plan(ctx, kind, rows) : null;
+      if (p) plans.push(p);
+    }
+    return plans;
   }
 
   // ---------------------------------------------------------------------------
@@ -391,25 +570,39 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
 
   private async tail(ctx: QueueContext, r: Round, now: Date) {
     const takenBack = await this.findTakenBack(ctx);
-    const waiting = await this.queue.prepareWaiting(this.prisma, ctx);
+    // Jobs held unbuilt, a few pages of them, each in its own short step; the next round goes on where this one ended
+    for (let i = 0; i < UNBUILT_PAGES; i++) {
+      const waiting = await this.queue.nextWaiting(this.prisma, ctx);
+      if (waiting.ids.length) {
+        await withCompanyLock(this.prisma, ctx.conn.companyId, async (db) => {
+          await this.queue.refreshContext(db, ctx);
+          await this.queue.applyWaiting(db, ctx, waiting);
+        }, PAGE_LOCK);
+      }
+      if (waiting.next == null) break;
+    }
     const series = await this.queue.prepareSeries(this.prisma, ctx);
     const res = await withCompanyLock(this.prisma, ctx.conn.companyId, async (db) => {
       await this.queue.refreshContext(db, ctx);
       await this.supersedeTakenBack(db, ctx, takenBack);
-      await this.queue.applyWaiting(db, ctx, waiting);
       await this.queue.expireLeases(db, now);
       await this.queue.applySeries(db, ctx, series);
-      await this.queue.refreshHolds(db, ctx.conn, ctx.book.mapping, now);
+      const fresh = await db.tallyConnection.findUnique({ where: { id: ctx.conn.id } });
+      await this.queue.refreshHolds(db, fresh ?? r.conn, ctx.book.mapping, now);
       await this.renew(r, {}, db);
     }, TAIL_LOCK);
     if (!res.ran) throw new Error('company lock not taken');
   }
 
-  /** Waiting customer alterations whose owner change was taken back, read with no lock (a page of PAGE). */
+  /**
+   * Waiting customer alterations whose change was taken back, read with no lock (a page of PAGE): no group move pending, and
+   * the ledger's key moved on from the job's. A terms change (S2: the key holds the credit days and cycle) keeps the key it
+   * was queued with, so it stays; one changed again or back is dropped, and the next round compares with what Tally holds.
+   */
   private async findTakenBack(ctx: QueueContext): Promise<{ id: string; docId: string }[]> {
     const waiting = await this.prisma.tallyJob.findMany({
       where: { companyId: ctx.conn.companyId, mode: ctx.conn.mode, kind: 'LEDGER_CUSTOMER', action: 'ALTER', state: { in: ['QUEUED', 'HELD'] } },
-      select: { id: true, docId: true },
+      select: { id: true, docId: true, key: true },
       orderBy: { seq: 'asc' },
       take: PAGE,
     });
@@ -424,17 +617,17 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
     const byId = new Map(customers.map((c) => [c.customer_id, c]));
     return waiting.filter((w) => {
       const c = byId.get(w.docId);
-      return c && !c.tally_group_pending;
+      return c && !c.tally_group_pending && (c.key ?? '') !== w.key;
     });
   }
 
-  /** A customer's group move taken back before it was sent: the waiting alteration is replaced (demo syncOutbox). */
+  /** A customer's change taken back (or changed again) before it was sent: the waiting alteration is replaced (demo syncOutbox). */
   private async supersedeTakenBack(db: Db, ctx: QueueContext, takenBack: { id: string; docId: string }[]) {
     if (!takenBack.length) return;
-    const still = await db.tallyJob.findMany({ where: { id: { in: takenBack.map((t) => t.id) }, state: { in: ['QUEUED', 'HELD'] } }, select: { id: true, docId: true } });
+    const still = await db.tallyJob.findMany({ where: { id: { in: takenBack.map((t) => t.id) }, state: { in: ['QUEUED', 'HELD'] } }, take: takenBack.length, select: { id: true, docId: true } });
     if (!still.length) return;
     await db.tallyJob.updateMany({ where: { id: { in: still.map((t) => t.id) }, state: { in: ['QUEUED', 'HELD'] } }, data: { state: 'SUPERSEDED', heldReason: null } });
-    await db.tallyAttempt.createMany({ data: still.map((t) => ({ jobId: t.id, outcome: 'NOT_SENT', text: 'The owner change was taken back before it was sent.', at: ctx.now })) });
+    await db.tallyAttempt.createMany({ data: still.map((t) => ({ jobId: t.id, outcome: 'NOT_SENT', text: 'The change was taken back, or changed again, before it was sent.', at: ctx.now })) });
     for (const t of still) ctx.latest.delete(refOf('LEDGER_CUSTOMER', t.docId));
   }
 }

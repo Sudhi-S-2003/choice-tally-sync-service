@@ -15,6 +15,20 @@ export interface LockOptions {
   timeoutMs?: number;
   /** SET LOCAL lock_timeout: the longest the advisory lock, or a row lock taken inside, is waited for. */
   lockTimeoutMs?: number;
+  /** The caller looks at the queue again itself right after: nobody else is woken. */
+  quiet?: boolean;
+}
+
+type QueueChanged = (companyId: string) => void;
+const listeners = new Set<QueueChanged>();
+
+/**
+ * Called after a transaction under a company's lock has committed: every change to its queue is made under that lock, so the
+ * agent's waiting long poll is told here and nowhere else (wake.service.ts, fault F15).
+ */
+export function onQueueChanged(fn: QueueChanged): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
 }
 
 /**
@@ -30,7 +44,9 @@ export async function withCompanyLock<T>(
   fn: (db: Db) => Promise<T>,
   opts: LockOptions = { wait: true },
 ): Promise<{ ran: true; value: T } | { ran: false }> {
-  return withNamedLock(prisma, lockKey(companyId), fn, opts);
+  const res = await withNamedLock(prisma, lockKey(companyId), fn, opts);
+  if (res.ran && !opts.quiet) for (const tell of listeners) tell(companyId);
+  return res;
 }
 
 /** The same transaction-scoped advisory lock under any name: the scheduled nightly check starts once across pods with it. */

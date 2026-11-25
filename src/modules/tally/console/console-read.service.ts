@@ -2,24 +2,48 @@ import { BadRequestException, ConflictException, Injectable, Logger, NotFoundExc
 import { Prisma, TallyDifference, TallyJob } from '@prisma/client';
 import type { FastifyReply } from 'fastify';
 import { ERROR_CODES, MAX_CHIP_REFS, MAX_XML_JOBS, MAX_XML_RANGE_DAYS, XML_BATCH, XML_DRAIN_TIMEOUT_MS } from '../../../common/constants/business.constants';
-import { cursorPage, decodeCursor, keysetWhere, orderByKeyset } from '../../../common/dto/cursor';
+import { cursorPage, decodeCursor, encodeCursor, keysetWhere, orderByKeyset } from '../../../common/dto/cursor';
+import { dateRange } from '../../../common/dto/list-query';
 import { RequestUser } from '../../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { chipFor, KIND_LABEL, SIMULATED_BANNER, STATE_LABEL, STATES, TallyChipView, XML_HONESTY } from '../domain/labels';
 import { maskBank, Names } from '../domain/mapping';
-import { parseRef, PENDING_STATES, PERSON_STATES, DONE_STATES, OPEN_DIFFERENCE_STATES } from '../domain/rules';
-import type { TallyJobKind, TallyJobState, TallyLane } from '../domain/types';
+import { ALL_KINDS, CONFIRMED_STATES, laneOf, parseRef, PENDING_STATES, PERSON_STATES, SERIES_DONE_STATES, OPEN_DIFFERENCE_STATES, SILENCE_MS } from '../domain/rules';
+import type { TallyJobKind, TallyJobState, TallyLane, TallyMode } from '../domain/types';
 import { importEnvelope, plainLines, voucherTotal } from '../domain/xml';
+import { hiddenText, stillHidden } from '../pull/period';
 import { ConnectionsService } from '../connections/connections.service';
 import { MappingService } from '../mapping/mapping.service';
+import { QueueService } from '../queue/queue.service';
 import { OwnerReaderService } from '../sources/owner-reader.service';
-import { diffView, fmtAt, JOB_ROW_SELECT, jobRow, parsedOf } from './presenters';
-import { toDbDate } from '../queue/queue.service';
+import { datedRange, jobBounds, jobOrder, JobRange, searchJobIds } from './job-search';
+import { nameFixView } from './name-fixes.service';
+import { diffView, fmtAt, JOB_ROW_SELECT, jobRow, JobRowSource, parsedOf, pullView } from './presenters';
+import { dayRange, daysBetween, formatBusinessDate, fromDbDate, isRealDate, toDbDate, wallClock } from '../../../common/utils/date.util';
 
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
-const DAY_MS = 24 * 60 * 60 * 1000;
-/** The console shows at most this many differences: every open one first. */
-const CONSOLE_DIFFERENCES = 100;
+/** 24 hours, for the queue's 30-day average (a span of instants, not business days). */
+/** The console's first pages: the lists go on with their cursors (GET /tally/jobs?view=, /differences, /nightly, /series). */
+const FIRST = { needsPerson: 100, queue: 100, recent: 50, differences: 100, nightly: 30, series: 100 } as const;
+/** Counts beyond this are "1,000 or more": one indexed read answers them, however long a queue is. */
+const COUNT_CAP = 1000;
+/** The console's count per state stops here. */
+const STATE_CAP = 10_000;
+/** What is done with is only said to be many: nobody works through it. */
+const DONE_CAP = 1000;
+/** Done, or withdrawn (D-N10): history, counted to the smaller cap. */
+const capOf = (state: TallyJobState) => (SERIES_DONE_STATES.includes(state) && state !== 'DRIFT' ? DONE_CAP : STATE_CAP);
+/** Time to reach Tally: over this many of the app's vouchers, found among at most this many newest confirmations. */
+const TIME_OF = 100;
+const TIME_SCAN = 1000;
+/** The words a search takes. */
+const SEARCH_WORDS = 10;
+/** A company's voucher types, attempts and dependencies of one document: bounded by what they are. */
+const ATTEMPTS_SHOWN = 1000;
+const JOBS_OF_DOCUMENT = 200;
+const JOB_COLUMNS = Prisma.raw(Object.keys(JOB_ROW_SELECT).map((k) => `t."${k}"`).join(', '));
+const ALL_STATES: TallyJobState[] = STATES;
+
+type Page<T> = { items: T[]; pagination: { limit: number; totalItems: number | null }; nextCursor: string | null };
 
 /** A download checked and ready: the file is produced by `chunks` as it is written. */
 export interface XmlDownload {
@@ -37,8 +61,12 @@ export interface XmlJobFile {
   banner: string | null;
 }
 
-export interface JobsListQuery { cursor?: string; limit?: number; state?: string[]; lane?: string; kind?: string[] }
-export interface DifferencesListQuery { cursor?: string; limit?: number; state?: string[]; kind?: string[] }
+export interface PageQuery { cursor?: string; limit?: number }
+/** Business days, both included. */
+export interface DatedQuery extends PageQuery { from?: string; to?: string }
+export interface JobsListQuery extends DatedQuery { state?: string[]; lane?: string; kind?: string[]; view?: 'needs-person' | 'queue' | 'recent' | 'not-checked' }
+export interface DifferencesListQuery extends DatedQuery { state?: string[]; kind?: string[]; foundBy?: string; cause?: string }
+export interface SearchQuery extends DatedQuery { q?: string }
 
 /**
  * Waits when the socket's buffer is full, so a slow client slows the reads instead of filling memory, but never for ever
@@ -80,6 +108,7 @@ export class ConsoleReadService {
     private readonly connections: ConnectionsService,
     private readonly mapping: MappingService,
     private readonly owners: OwnerReaderService,
+    private readonly queue: QueueService,
   ) {}
 
   /** Document → chip word: the latest job per ref in the current mode that is not replaced. No values, no names. */
@@ -91,26 +120,118 @@ export class ConsoleReadService {
       if (r.length > 100 || !parseRef(r) || !/^[A-Za-z0-9._:-]+$/.test(r)) throw new BadRequestException({ error: ERROR_CODES.INVALID_REF, message: `${r.slice(0, 100)} is not a <KIND>:<id> ref.` });
     }
     const mode = this.connections.modeOf(await this.connections.active(companyId));
-    const jobs = await this.prisma.tallyJob.findMany({ where: { companyId, mode, ref: { in: refs }, state: { not: 'SUPERSEDED' } }, orderBy: { seq: 'desc' }, select: { ref: true, state: true } });
+    const jobs = await this.queue.readLatest(this.prisma, { companyId, mode }, refs);
     const out: Record<string, TallyChipView> = {};
-    for (const j of jobs) {
-      if (out[j.ref]) continue;
-      const chip = chipFor(j.state as TallyJobState);
-      if (chip) out[j.ref] = chip;
+    for (const [ref, j] of jobs) {
+      const chip = chipFor(j.state as TallyJobState, !!j.notCheckedSince);
+      if (chip) out[ref] = chip;
     }
     return out;
+  }
+
+  /**
+   * How fresh Tally's side is (P4 section 7), shown beside every figure fed by Tally: one indexed read, so it is asked as often
+   * as a screen likes and never of Tally. Counts stop at 1,000.
+   */
+  async freshness(companyId: string, now = new Date()) {
+    const [c] = await this.prisma.$queryRaw<FreshRow[]>`/* freshness */
+      SELECT c.mode, c."clientId", c."lastHelloAt", c."counterAt", c."tallyReachable", c."tallyVersion", c."companyOpen", c.backup, c."breakerAt", c."heldCode", c."vchCounter",
+             (SELECT p.position FROM tally_pull_cursors p WHERE p."companyId" = c."companyId" AND p.mode = c.mode AND p.epoch = c.epoch AND p.stream = 'CHANGES' AND p.tile = '') AS position,
+             EXISTS (SELECT 1 FROM tally_pull_cursors p WHERE p."companyId" = c."companyId" AND p.mode = c.mode AND p.epoch = c.epoch AND p."parkedAt" IS NOT NULL) AS stopped,
+             c.paused, c."recheckSince", c."noCounterSince", c."priorToCheck", c."hiddenFrom", c."hiddenTo", c."hiddenUntil", c."deletionsTo", c."deletionsFrom", c."deletionsUpTo", n.at AS "runAt", s."viewFails",
+             EXISTS (SELECT 1 FROM tally_pull_cursors p WHERE p."companyId" = c."companyId" AND p.mode = c.mode AND p.epoch = c.epoch AND p.stream = 'MASTERS' AND p.tile = '' AND p."movedAt" IS NOT NULL) AS names,
+             (SELECT COUNT(*)::int FROM (SELECT 1 FROM tally_read_requests r WHERE r."runId" = n.id AND r.state IN ('PENDING', 'LEASED') LIMIT ${COUNT_CAP}::int) x) AS lists,
+             (SELECT COUNT(*)::int FROM (SELECT 1 FROM tally_wanted_bodies w WHERE w."companyId" = c."companyId" AND w.mode = c.mode AND w.epoch = c.epoch ORDER BY w."masterId" LIMIT ${COUNT_CAP}::int) x) AS bodies,
+             (SELECT COUNT(*)::int FROM (SELECT 1 FROM tally_differences d WHERE d."companyId" = c."companyId" AND d.mode = c.mode AND d.state IN ('OPEN', 'BRINGING_IN') LIMIT ${COUNT_CAP}::int) x) AS differences,
+             (SELECT COUNT(*)::int FROM (SELECT 1 FROM tally_jobs j WHERE j."companyId" = c."companyId" AND j.mode = c.mode AND j.state IN ('QUEUED', 'HELD', 'SENDING', 'FAILED', 'DLQ') LIMIT ${COUNT_CAP}::int) x) AS pushes,
+             (SELECT COUNT(*)::int FROM (SELECT 1 FROM tally_jobs j WHERE j."companyId" = c."companyId" AND j.mode = c.mode AND j."notCheckedSince" IS NOT NULL AND j.state IN ('SYNCED', 'VERIFIED') LIMIT ${COUNT_CAP}::int) x) AS unchecked
+        FROM tally_connections c
+        LEFT JOIN LATERAL (SELECT r.id, r.at FROM tally_nightly_runs r WHERE r."companyId" = c."companyId" AND r.mode = c.mode AND r.state = 'WAITING_FOR_TALLY' ORDER BY r.at DESC LIMIT 1) n ON TRUE
+        LEFT JOIN tally_scan_states s ON s."companyId" = c."companyId" AND s.mode = c.mode
+       WHERE c."companyId" = ${companyId} AND c.status = 'ACTIVE' LIMIT 1`;
+    if (!c) return { company: companyId, paired: false as const, mode: null, tallyAnswers: false, countersAt: null, notAnsweringSince: null, tallySays: null, changesNotRead: 0, openDifferences: 0, waitingPushes: 0, notChecked: 0, atLeast: false, readingStopped: false, held: null, paused: false, notSending: null, documentsNotRead: [], deletions: null, text: 'Not paired with Tally.' };
+    // Tally's own list and nothing else: a hello repeats an older list while Tally does not answer
+    const heard = c.counterAt ?? (c.noCounterSince ? c.lastHelloAt : null);
+    const answers = !!c.clientId && c.tallyReachable && c.companyOpen && !!heard && now.getTime() - heard.getTime() <= SILENCE_MS;
+    const behind = c.vchCounter != null && c.position != null && BigInt(c.vchCounter) > BigInt(c.position) ? Number(BigInt(c.vchCounter) - BigInt(c.position)) : 0;
+    const changes = behind + c.bodies;
+    const notRead = viewFailsView(c.viewFails);
+    const n = (k: number, one: string, many: string) => `${k >= COUNT_CAP ? `${COUNT_CAP} or more` : k} ${k === 1 ? one : many}`;
+    // Why nothing is sent, in words; null when it is. Said before how fresh Tally's side is
+    const notSending = c.heldCode ? 'Tally was restored from a backup: nothing is sent until someone releases it'
+      : c.breakerAt ? 'Stopped: Tally stopped twice in half an hour'
+      : c.recheckSince ? 'Tally stopped, restarted or fell silent: what it holds is checked before anything is sent'
+      : c.paused ? 'Sending to Tally is paused'
+      : null;
+    const waits = [c.pushes ? n(c.pushes, 'document not in Tally yet', 'documents not in Tally yet') : null, c.differences ? n(c.differences, 'difference open', 'differences open') : null].filter(Boolean).join(', ');
+    const text = !answers
+      ? heard ? `Tally not answering since ${timeOf(heard)}` : 'Tally has not answered yet'
+      : notSending ?? (
+        c.noCounterSince || c.vchCounter == null ? 'Tally has not given its change counter: what is changed there is not read'
+        : c.stopped ? 'Reading from Tally stopped: someone must look'
+        : stillHidden(c, now) ? hiddenText(c)
+        : c.unchecked ? `${c.unchecked} document${c.unchecked === 1 ? '' : 's'} not checked again after Tally stopped`
+        : notRead.length ? `Documents of the app could not be read since ${timeOf(new Date(notRead[0].since))}: some are not queued for Tally`
+        : changes ? `${changes} change${changes === 1 ? '' : 's'} in Tally not read yet`
+        : c.names ? 'Names changed in Tally not read yet'
+        : waits ? `Read from Tally at ${timeOf(heard!)}: ${waits}`
+        : `In step with Tally at ${timeOf(heard!)}`);
+    return {
+      company: companyId,
+      paired: true as const,
+      mode: c.mode,
+      simulated: c.mode === 'SIMULATED',
+      tallyAnswers: answers,
+      countersAt: fmtAt(c.counterAt),
+      notAnsweringSince: answers ? null : fmtAt(heard),
+      // What the agent says of a Tally that does not answer: an error window to look for, for example
+      tallySays: c.tallyReachable ? null : c.tallyVersion,
+      changesNotRead: changes,
+      openDifferences: c.differences,
+      waitingPushes: c.pushes,
+      // Confirmed just before Tally stopped, and not read again since
+      notChecked: c.unchecked,
+      atLeast: c.bodies >= COUNT_CAP || c.differences >= COUNT_CAP || c.pushes >= COUNT_CAP || c.unchecked >= COUNT_CAP,
+      readingStopped: c.stopped || !!c.breakerAt,
+      held: c.heldCode,
+      paused: c.paused,
+      notSending,
+      // After a restore: what was sent before it is not compared with whole lists yet
+      restoreToCompare: c.priorToCheck,
+      // The dates the period open in Tally does not show: nothing dated then is sent, nothing is called missing
+      notShown: stillHidden(c, now) ? { from: fromDbDate(c.hiddenFrom), to: fromDbDate(c.hiddenTo), text: hiddenText(c) } : null,
+      // Owners' views not read whole: their documents are not queued
+      documentsNotRead: notRead,
+      deletions: deletionsView(c),
+      text,
+    };
   }
 
   /** The dashboard's small count (demo notYetInTally). */
   async notYet(companyId: string) {
     const mode = this.connections.modeOf(await this.connections.active(companyId));
-    const [vouchers, masters, needsPerson, differences] = await Promise.all([
-      this.prisma.tallyJob.count({ where: { companyId, mode, lane: 'VOUCHER', state: { in: PENDING_STATES } } }),
-      this.prisma.tallyJob.count({ where: { companyId, mode, lane: 'MASTER', state: { in: PENDING_STATES } } }),
-      this.prisma.tallyJob.count({ where: { companyId, mode, state: { in: PERSON_STATES } } }),
-      this.prisma.tallyDifference.count({ where: { companyId, mode, state: { in: OPEN_DIFFERENCE_STATES } } }),
+    const [lanes, needsPerson, differences] = await Promise.all([
+      this.waitingByLane(companyId, mode),
+      this.waitingIn(companyId, mode, PERSON_STATES),
+      this.prisma.tallyDifference.count({ where: { companyId, mode, state: { in: OPEN_DIFFERENCE_STATES } }, take: COUNT_CAP }),
     ]);
-    return { count: vouchers, masters, needsPerson, differences };
+    return { count: lanes.VOUCHER, masters: lanes.MASTER, needsPerson, differences, atLeast: [lanes.VOUCHER, lanes.MASTER, needsPerson, differences].some((k) => k >= STATE_CAP || k === COUNT_CAP) };
+  }
+
+  /** Waiting jobs of each lane, each state counted up to its cap on its own range of [companyId, mode, state, lane, seq, id]. */
+  private async waitingByLane(companyId: string, mode: TallyMode): Promise<Record<TallyLane, number>> {
+    const rows = await this.prisma.$queryRaw<{ lane: TallyLane; n: number }[]>`/* waiting-by-lane */
+      SELECT l.lane, LEAST(SUM((SELECT COUNT(*) FROM (SELECT 1 FROM tally_jobs t WHERE t."companyId" = ${companyId} AND t.mode = ${mode}::"TallyMode" AND t.state = s.state::"TallyJobState" AND t.lane = l.lane::"TallyLane" LIMIT ${STATE_CAP}::int) x)), ${STATE_CAP}::int)::int AS n
+        FROM unnest(ARRAY['MASTER', 'VOUCHER']::text[]) AS l(lane) CROSS JOIN unnest(${PENDING_STATES}::text[]) AS s(state) GROUP BY l.lane LIMIT 2`;
+    const out: Record<TallyLane, number> = { MASTER: 0, VOUCHER: 0 };
+    for (const r of rows) out[r.lane] = r.n;
+    return out;
+  }
+
+  /** Jobs in these states, each counted up to its cap. */
+  private async waitingIn(companyId: string, mode: TallyMode, states: TallyJobState[]): Promise<number> {
+    const counted = await this.stateCounts(companyId, mode);
+    return counted.filter((g) => states.includes(g.state)).reduce((s, g) => s + g.n, 0);
   }
 
   async console(companyId: string, now = new Date()) {
@@ -118,35 +239,26 @@ export class ConsoleReadService {
     const mode = this.connections.modeOf(conn);
     const mappingRow = await this.mapping.ensure(this.prisma, companyId);
     const mapping = this.mapping.toData(mappingRow);
-    const where = { companyId, mode };
-    const [grouped, laneGroups, oldest, needsPerson, queue, recent, openDiffs, nightly, series, heldBySeries, delay] = await Promise.all([
-      this.prisma.tallyJob.groupBy({ by: ['state'], where, _count: { _all: true } }),
-      this.prisma.tallyJob.groupBy({ by: ['lane'], where: { ...where, state: { in: PENDING_STATES } }, _count: { _all: true } }),
-      // The oldest waiting job by seq (the order jobs were made in), on the [companyId, mode, state, lane, seq] index
-      this.prisma.tallyJob.findFirst({ where: { ...where, state: { in: PENDING_STATES } }, orderBy: { seq: 'asc' }, select: { createdAt: true } }),
-      this.prisma.tallyJob.findMany({ where: { ...where, state: { in: PERSON_STATES } }, orderBy: { seq: 'asc' }, take: 200, select: JOB_ROW_SELECT }),
-      this.prisma.tallyJob.findMany({ where: { ...where, state: { in: ['QUEUED', 'HELD', 'SENDING'] } }, orderBy: [{ lane: 'asc' }, { seq: 'asc' }], take: 200, select: JOB_ROW_SELECT }),
-      this.prisma.tallyJob.findMany({ where: { ...where, state: { in: DONE_STATES } }, orderBy: { seq: 'desc' }, take: 50, select: JOB_ROW_SELECT }),
-      // Open differences first, newest first, on [companyId, mode, state, foundAt, id]; the rest fill up to 100 below
-      this.prisma.tallyDifference.findMany({ where: { ...where, state: { in: OPEN_DIFFERENCE_STATES } }, orderBy: [{ foundAt: 'desc' }, { id: 'desc' }], take: CONSOLE_DIFFERENCES }),
-      this.prisma.tallyNightlyRun.findMany({ where, orderBy: { at: 'desc' }, take: 30 }),
-      this.prisma.seriesExpected.findMany({ where, orderBy: [{ seriesKey: 'asc' }, { fy: 'asc' }], take: 200 }),
-      this.prisma.tallyJob.groupBy({ by: ['seriesKey', 'seriesFy'], where: { ...where, state: 'HELD', action: 'CREATE', seriesKey: { not: null } }, _count: { _all: true } }),
-      this.prisma.$queryRaw<{ ms: number | null }[]>`SELECT AVG(EXTRACT(EPOCH FROM ("syncedAt" - "createdAt")) * 1000)::float8 AS ms FROM tally_jobs WHERE "companyId" = ${companyId} AND mode = ${mode}::"TallyMode" AND origin = 'APP' AND "syncedAt" IS NOT NULL AND "createdAt" >= ${new Date(now.getTime() - 30 * DAY_MS)}`,
+    const [notChecked, counted, lanes, oldest, needsPerson, queue, recent, differences, nightly, series, delay, unsafeTypes] = await Promise.all([
+      this.listJobs(companyId, { view: 'not-checked', limit: FIRST.needsPerson }, mode),
+      this.stateCounts(companyId, mode),
+      this.waitingByLane(companyId, mode),
+      // The oldest waiting job by seq (the order jobs were made in): one index entry of each waiting state
+      this.oldestWaiting(companyId, mode),
+      this.listJobs(companyId, { view: 'needs-person', limit: FIRST.needsPerson }, mode),
+      this.listJobs(companyId, { view: 'queue', limit: FIRST.queue }, mode),
+      this.listJobs(companyId, { view: 'recent', limit: FIRST.recent }, mode),
+      this.consoleDifferences(companyId, mode),
+      this.listNightly(companyId, { limit: FIRST.nightly }, mode),
+      this.listSeries(companyId, { limit: FIRST.series }, mode),
+      this.timeToTally(companyId, mode),
+      mapping.typeCheck === 'OFF' ? Promise.resolve([] as { name: string; unsafe: string | null }[]) : this.prisma.tallyVoucherType.findMany({ where: { companyId, unsafe: { not: null } }, orderBy: { nameKey: 'asc' }, take: 500, select: { name: true, unsafe: true } }),
     ]);
     const counts = Object.fromEntries(STATES.map((s) => [s, 0])) as Record<TallyJobState, number>;
-    for (const g of grouped) counts[g.state as TallyJobState] = g._count._all;
-    const lanes: Record<TallyLane, number> = { MASTER: 0, VOUCHER: 0 };
-    for (const g of laneGroups) lanes[g.lane as TallyLane] = g._count._all;
-    // Masters first in the queue (lane MASTER sorts before VOUCHER). Every open difference shows before any settled one
-    const settled = openDiffs.length < CONSOLE_DIFFERENCES
-      ? await this.prisma.tallyDifference.findMany({ where: { ...where, state: { notIn: OPEN_DIFFERENCE_STATES } }, orderBy: [{ foundAt: 'desc' }, { id: 'desc' }], take: CONSOLE_DIFFERENCES - openDiffs.length })
-      : [];
-    const diffs = [...openDiffs, ...settled];
-    const diffJobs = await this.latestVoucherJobs(companyId, mode, diffs.map((d) => d.jobRef).filter((r): r is string => !!r));
-    const held = new Map(heldBySeries.map((h) => [`${h.seriesKey}|${h.seriesFy}`, h._count._all]));
+    for (const g of counted) counts[g.state] = g.n;
+    // Only the types this company's vouchers use: the rest of Tally's types are its own affair
+    const used = new Set(Object.values(mapping.voucherTypes).map((t) => t.toLowerCase()));
     const { systemLedgers, banks } = await this.ownerParts(companyId, mapping);
-    const names = await this.staffNames(diffs.map((d) => d.settledBy));
     return {
       banner: mode === 'SIMULATED' ? SIMULATED_BANNER : null,
       xmlHonesty: XML_HONESTY,
@@ -167,15 +279,26 @@ export class ConsoleReadService {
       },
       syncStart: fmtAt(conn?.syncStart),
       counts,
+      // A state with this many jobs or more: its count stops there, so the console costs the same whatever the history
+      countsAtLeast: counted.filter((g) => g.n >= capOf(g.state)).map((g) => g.state),
       lanes,
-      oldestAgeMs: oldest ? now.getTime() - oldest.createdAt.getTime() : null,
-      averageDelayMs: delay[0]?.ms != null ? Math.round(delay[0].ms) : null,
-      needsPerson: needsPerson.map(jobRow),
-      queue: queue.map(jobRow),
-      recent: recent.map(jobRow),
-      differences: diffs.map((d) => diffView(d, d.jobRef ? diffJobs.get(d.jobRef) ?? null : null, names)),
-      nightly: nightly.map((n) => ({ ...n, at: fmtAt(n.at), finishedAt: fmtAt(n.finishedAt), windowFrom: n.windowFrom.toISOString().slice(0, 10) })),
-      series: series.map((s) => ({ seriesKey: s.seriesKey, fy: s.fy, expectedNext: s.expectedNext, held: held.get(`${s.seriesKey}|${s.fy}`) ?? 0 })),
+      oldestAgeMs: oldest ? now.getTime() - oldest.getTime() : null,
+      // S1-21 / D-N5: from each document's own time to Tally confirming it, over the last 100 sent (yardstick: 95 within 10 s)
+      averageDelayMs: delay.meanMs,
+      timeToTally: delay,
+      needsPerson: needsPerson.items,
+      // Confirmed just before Tally stopped, and not read again since
+      notChecked: notChecked.items,
+      queue: queue.items,
+      recent: recent.items,
+      differences: differences.items,
+      nightly: nightly.items,
+      series: series.items,
+      // Where each list goes on: GET /tally/jobs?view=needs-person|not-checked|queue|recent, /differences, /nightly, /series
+      cursors: {
+        needsPerson: needsPerson.nextCursor, notChecked: notChecked.nextCursor, queue: queue.nextCursor, recent: recent.nextCursor, differencesOpen: differences.openCursor, nightly: nightly.nextCursor, series: series.nextCursor,
+      },
+      typeWarnings: unsafeTypes.filter((t) => used.has(t.name.toLowerCase())).map((t) => ({ voucherType: t.name, why: t.unsafe! })),
       mapping: { ...mapping, tenderBanks: mapping.tenderBanks },
       systemLedgers,
       banks,
@@ -211,12 +334,77 @@ export class ConsoleReadService {
     }
   }
 
-  private async latestVoucherJobs(companyId: string, mode: string, refs: string[]): Promise<Map<string, TallyJob>> {
-    if (!refs.length) return new Map();
-    const jobs = await this.prisma.tallyJob.findMany({ where: { companyId, mode: mode as any, ref: { in: [...new Set(refs)] }, lane: 'VOUCHER' }, orderBy: { seq: 'desc' } });
-    const out = new Map<string, TallyJob>();
-    for (const j of jobs) if (!out.has(j.ref)) out.set(j.ref, j);
-    return out;
+  /**
+   * The job each document is judged by, whole: the last one Tally confirmed (a change that only waits to go is not the app's side
+   * of a difference), else the latest. One index entry a document, then the rows by id.
+   */
+  private async judgedJobs(companyId: string, mode: TallyMode, refs: string[]): Promise<Map<string, TallyJob>> {
+    const wanted = [...new Set(refs)];
+    if (!wanted.length) return new Map();
+    const confirmed = await this.prisma.$queryRaw<{ id: string; ref: string }[]>`/* judged-jobs */
+      SELECT j.id, j.ref FROM unnest(${wanted}::text[]) AS r(ref)
+       CROSS JOIN LATERAL (
+         SELECT t.id, t.ref FROM tally_jobs t
+          WHERE t."companyId" = ${companyId} AND t.mode = ${mode}::"TallyMode" AND t.ref = r.ref AND t.state = ANY(${CONFIRMED_STATES}::"TallyJobState"[])
+          ORDER BY t.seq DESC LIMIT 1) j`;
+    const known = new Set(confirmed.map((c) => c.ref));
+    const latest = await this.queue.readLatest(this.prisma, { companyId, mode }, wanted.filter((r) => !known.has(r)));
+    const ids = [...confirmed.map((c) => c.id), ...[...latest.values()].map((j) => j.id)];
+    const jobs = ids.length ? await this.prisma.tallyJob.findMany({ where: { id: { in: ids } }, take: ids.length }) : [];
+    return new Map(jobs.map((j) => [j.ref, j]));
+  }
+
+  /**
+   * Time to reach Tally (S1-21, D-N5): from each document's own time (the owner view's `at`, kept as docAt) to Tally confirming it,
+   * over the last 100 vouchers the app created there; median, 95th percentile, mean, and how many took 10 s or less (the yardstick:
+   * 95 of 100). Bounded: the newest 1,000 confirmations read backwards on [companyId, mode, syncedAt], then the first 100 of them that
+   * are the app's own voucher creates. Brought-in documents, alterations, cancels and masters do not count.
+   */
+  private async timeToTally(companyId: string, mode: TallyMode): Promise<{ of: number; medianMs: number | null; p95Ms: number | null; meanMs: number | null; withinTenSeconds: number }> {
+    const [r] = await this.prisma.$queryRaw<{ n: number; median: number | null; p95: number | null; mean: number | null; within: number }[]>`/* time-to-tally */
+      SELECT COUNT(*)::int AS n, percentile_cont(0.5) WITHIN GROUP (ORDER BY y.ms)::float8 AS median, percentile_cont(0.95) WITHIN GROUP (ORDER BY y.ms)::float8 AS p95,
+             AVG(y.ms)::float8 AS mean, (COUNT(*) FILTER (WHERE y.ms <= 10000))::int AS within
+        FROM (SELECT x.ms FROM (
+                SELECT j."syncedAt", GREATEST(EXTRACT(EPOCH FROM (j."syncedAt" - j."docAt")) * 1000, 0) AS ms, j.origin, j.action, j.lane FROM tally_jobs j
+                 WHERE j."companyId" = ${companyId} AND j.mode = ${mode}::"TallyMode" AND j."syncedAt" IS NOT NULL
+                 ORDER BY j."syncedAt" DESC LIMIT ${TIME_SCAN}::int) x
+               WHERE x.origin = 'APP' AND x.action = 'CREATE' AND x.lane = 'VOUCHER'
+               ORDER BY x."syncedAt" DESC LIMIT ${TIME_OF}::int) y`;
+    const round = (v: number | null | undefined) => (v == null ? null : Math.round(v));
+    return { of: r?.n ?? 0, medianMs: round(r?.median), p95Ms: round(r?.p95), meanMs: round(r?.mean), withinTenSeconds: r?.within ?? 0 };
+  }
+
+  /**
+   * How many jobs each state holds, counted up to its cap on the state's own range of [companyId, mode, state, seq]. Bounded by the
+   * whole key and in its order: with plain equalities and a limit, a rare state was counted by reading the whole table.
+   */
+  private stateCounts(companyId: string, mode: TallyMode): Promise<{ state: TallyJobState; n: number }[]> {
+    return this.prisma.$queryRaw<{ state: TallyJobState; n: number }[]>`/* state-counts */
+      SELECT s.state, (SELECT COUNT(*)::int FROM (
+               SELECT t.seq FROM tally_jobs t
+                WHERE (t."companyId", t.mode, t.state) >= (${companyId}, ${mode}::"TallyMode", s.state::"TallyJobState") AND (t."companyId", t.mode, t.state) <= (${companyId}, ${mode}::"TallyMode", s.state::"TallyJobState")
+                ORDER BY t."companyId", t.mode, t.state, t.seq LIMIT s.cap) x) AS n
+        FROM unnest(${ALL_STATES}::text[], ${ALL_STATES.map(capOf)}::int[]) AS s(state, cap)`;
+  }
+
+  /** The oldest job still to go: the first of each waiting state, on [companyId, mode, state, seq]. */
+  private async oldestWaiting(companyId: string, mode: TallyMode): Promise<Date | null> {
+    const [oldest] = await this.prisma.$queryRaw<{ createdAt: Date }[]>`/* oldest-waiting */
+      SELECT j."createdAt" FROM unnest(${PENDING_STATES}::text[]) AS s(state)
+       CROSS JOIN LATERAL (
+         SELECT t.seq, t."createdAt" FROM tally_jobs t
+          WHERE (t."companyId", t.mode, t.state) >= (${companyId}, ${mode}::"TallyMode", s.state::"TallyJobState") AND (t."companyId", t.mode, t.state) <= (${companyId}, ${mode}::"TallyMode", s.state::"TallyJobState")
+          ORDER BY t."companyId", t.mode, t.state, t.seq LIMIT 1) j
+       ORDER BY j.seq LIMIT 1`;
+    return oldest?.createdAt ?? null;
+  }
+
+  /** Every open difference before any settled one, newest first: the console's first page of both. */
+  private async consoleDifferences(companyId: string, mode: TallyMode) {
+    const open = await this.listDifferences(companyId, { state: [...OPEN_DIFFERENCE_STATES], limit: FIRST.differences }, mode);
+    const left = FIRST.differences - open.items.length;
+    const settled = left > 0 ? await this.listDifferences(companyId, { state: ['RESENT', 'ACCEPTED', 'BROUGHT_IN', 'RESOLVED'], limit: left }, mode) : null;
+    return { items: [...open.items, ...(settled?.items ?? [])], openCursor: open.nextCursor };
   }
 
   /** The other company's summary, or null when there is none or the caller may not open it (README decision 17). */
@@ -226,43 +414,45 @@ export class ConsoleReadService {
     const conn = await this.connections.active(other);
     if (!conn) return null;
     const mode = conn.mode;
-    const [pending, needsPerson] = await Promise.all([
-      this.prisma.tallyJob.count({ where: { companyId: other, mode, state: { in: PENDING_STATES } } }),
-      this.prisma.tallyJob.count({ where: { companyId: other, mode, state: { in: PERSON_STATES } } }),
-    ]);
+    const [pending, needsPerson] = await Promise.all([this.waitingIn(other, mode, PENDING_STATES), this.waitingIn(other, mode, PERSON_STATES)]);
     return {
       company: other, tallyCompany: conn.tallyCompanyName, mode, reachable: conn.tallyReachable, companyOpen: conn.companyOpen, backup: conn.backup, paused: conn.paused,
       pending, needsPerson, lastSendAt: fmtAt(conn.lastSendAt), lastReadAt: fmtAt(conn.lastReadAt),
     };
   }
 
-  /** Every word must appear in the number, party, document id, ref or kind label. The latest 50. */
-  async search(companyId: string, q: string | undefined) {
-    const words = (q ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 10);
-    if (!words.length) return [];
+  /**
+   * Every word must appear in the number, party, document id, ref or kind label; newest first, or newest document first with
+   * document dates. Read to a fixed depth behind its cursor (searchJobIds).
+   */
+  async search(companyId: string, q: SearchQuery): Promise<Page<ReturnType<typeof jobRow>>> {
+    const words = (q.q ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, SEARCH_WORDS);
+    const limit = q.limit ?? 50;
+    if (!words.length) return { items: [], pagination: { limit, totalItems: null }, nextCursor: null };
     const mode = this.connections.modeOf(await this.connections.active(companyId));
-    // Kind labels match by word; numbers, parties and ERP references by the trigram-indexed docNo, party and ref (the ref is
-    // <KIND>:<document id>, so it holds the document id: no separate docId arm, which no index could serve)
-    const kinds = (Object.keys(KIND_LABEL) as TallyJobKind[]).filter((k) => words.some((w) => KIND_LABEL[k].toLowerCase().includes(w)));
-    const longest = [...words].sort((a, b) => b.length - a.length)[0];
-    const candidates = await this.prisma.tallyJob.findMany({
-      where: {
-        companyId, mode,
-        OR: [
-          { docNo: { contains: longest, mode: 'insensitive' } },
-          { party: { contains: longest, mode: 'insensitive' } },
-          { ref: { contains: longest, mode: 'insensitive' } },
-          ...(kinds.length ? [{ kind: { in: kinds } }] : []),
-        ],
-      },
-      orderBy: { seq: 'desc' },
-      take: 500,
-      select: JOB_ROW_SELECT,
-    });
-    return candidates
-      .filter((j) => words.every((w) => `${j.docNo} ${j.party ?? ''} ${j.ref} ${KIND_LABEL[j.kind as TallyJobKind]}`.toLowerCase().includes(w)))
-      .slice(0, 50)
-      .map(jobRow);
+    const { range, sortBy, valueOf } = this.newestFirst(companyId, mode, q);
+    const ids = await searchJobIds(this.prisma, range, words, limit + 1);
+    const read = new Map((ids.length ? await this.prisma.tallyJob.findMany({ where: { id: { in: ids } }, take: ids.length, select: JOB_ROW_SELECT }) : []).map((j) => [j.id, j]));
+    const page = cursorPage(ids.flatMap((id) => read.get(id) ?? []), limit, sortBy, 'desc', valueOf);
+    return { ...page, items: page.items.map(jobRow) };
+  }
+
+  /** Where a list of jobs goes on from: by seq, or with document dates by (docDate, seq), which the cursor then carries. */
+  private newestFirst(companyId: string, mode: TallyMode, q: DatedQuery): { range: JobRange; sortBy: string; valueOf: (r: JobRowSource) => string } {
+    dayRange(q.from, q.to);
+    if (!datedRange(q)) {
+      const position = q.cursor ? decodeCursor(q.cursor, 'seq', 'desc') : null;
+      return { range: { companyId, mode, before: { seq: position ? seqOf(position.value) : MAX_SEQ } }, sortBy: 'seq', valueOf: (r) => String(r.seq) };
+    }
+    const position = q.cursor ? decodeCursor(q.cursor, 'docDate', 'desc') : null;
+    const [docDate, seq] = position ? String(position.value).split(':') : [];
+    if (position && !isRealDate(docDate)) throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
+    return {
+      // A cursor of a later range starts this one, never past its end
+      range: { companyId, mode, from: q.from, to: q.to, before: position && (!q.to || docDate <= q.to) ? { docDate, seq: seqOf(seq ?? null) } : { seq: MAX_SEQ } },
+      sortBy: 'docDate',
+      valueOf: (r) => `${fromDbDate(r.docDate)}:${r.seq}`,
+    };
   }
 
   private async findJob(companyId: string, id: string): Promise<TallyJob> {
@@ -289,11 +479,11 @@ export class ConsoleReadService {
     const parsed = parsedOf(j);
     const deps = j.dependsOn.filter((d) => !d.startsWith('wait:'));
     const [depJobs, related] = await Promise.all([
-      deps.length ? this.prisma.tallyJob.findMany({ where: { id: { in: deps } }, select: { id: true, docNo: true, state: true } }) : Promise.resolve([]),
-      this.prisma.tallyJob.findMany({ where: { companyId, mode: j.mode, ref: j.ref }, orderBy: { seq: 'asc' }, select: { id: true, action: true } }),
+      deps.length ? this.prisma.tallyJob.findMany({ where: { id: { in: deps.slice(0, JOBS_OF_DOCUMENT) } }, take: JOBS_OF_DOCUMENT, select: { id: true, docNo: true, state: true } }) : Promise.resolve([]),
+      this.prisma.tallyJob.findMany({ where: { companyId, mode: j.mode, ref: j.ref }, orderBy: { seq: 'desc' }, take: JOBS_OF_DOCUMENT, select: { id: true, action: true } }),
     ]);
     const actionOf = new Map(related.map((r) => [r.id, r.action]));
-    const attempts = await this.prisma.tallyAttempt.findMany({ where: { jobId: { in: related.map((r) => r.id) } }, orderBy: { at: 'asc' }, take: 1000 });
+    const attempts = (await this.prisma.tallyAttempt.findMany({ where: { jobId: { in: related.map((r) => r.id) } }, orderBy: { at: 'desc' }, take: ATTEMPTS_SHOWN })).reverse();
     const names = await this.staffNames(attempts.map((a) => a.by));
     // A job linked to a document brought in from Tally: who brought it in (the owner view's tally_brought_in_by) and when
     const broughtIn = j.origin === 'BROUGHT_IN' ? attempts.find((a) => a.jobId === j.id && a.outcome === 'BROUGHT_IN') ?? null : null;
@@ -341,9 +531,9 @@ export class ConsoleReadService {
     const { conn, name } = await this.tallyCompanyOf(companyId);
     const banner = this.connections.modeOf(conn) === 'SIMULATED' ? SIMULATED_BANNER : null;
     const { from, to } = q;
-    const valid = (d?: string) => !!d && ISO_DATE.test(d) && !Number.isNaN(toDbDate(d).getTime()) && toDbDate(d).toISOString().startsWith(d);
+    const valid = (d?: string): d is string => isRealDate(d);
     if (!valid(from) || !valid(to) || from! > to!) throw new BadRequestException({ error: ERROR_CODES.DATE_RANGE, message: 'Choose a from date and a to date.' });
-    if ((toDbDate(to!).getTime() - toDbDate(from!).getTime()) / DAY_MS > MAX_XML_RANGE_DAYS) throw new BadRequestException({ error: ERROR_CODES.DATE_RANGE, message: `Choose at most ${MAX_XML_RANGE_DAYS} days.` });
+    if (daysBetween(from!, to!) > MAX_XML_RANGE_DAYS) throw new BadRequestException({ error: ERROR_CODES.DATE_RANGE, message: `Choose at most ${MAX_XML_RANGE_DAYS} days.` });
     const mode = this.connections.modeOf(conn);
     const where = { companyId, mode, lane: 'VOUCHER' as const, docDate: { gte: toDbDate(from!), lte: toDbDate(to!) }, state: { not: 'SUPERSEDED' as const }, payloadXml: { not: '' } };
     const seqs = await this.prisma.tallyJob.findMany({ where, orderBy: { seq: 'asc' }, take: MAX_XML_JOBS + 1, select: { seq: true } });
@@ -423,66 +613,290 @@ export class ConsoleReadService {
   // Paged lists (AGENT.md §3.3 keyset): every job and every difference, beyond the console's fixed summary
   // ---------------------------------------------------------------------------
 
-  /** GET /tally/jobs: job rows newest first by seq, filtered by state, lane and kind; `cursor` continues. */
-  async listJobs(companyId: string, q: JobsListQuery) {
-    const mode = this.connections.modeOf(await this.connections.active(companyId));
+  /**
+   * Job rows newest first by seq, at most `limit`, of some states and kinds. Every state (and kind) asked for is one range of an
+   * index whose last column is seq, ordered and bounded by the index's whole key (background-jobs.md 1a): with plain equalities
+   * and ORDER BY seq PostgreSQL walked the unique index on seq and threw the other states away (200,000 rows for a page, PG 18).
+   */
+  private jobsPage(companyId: string, mode: TallyMode, q: { states: TallyJobState[] | null; kinds: TallyJobKind[] | null; before: bigint | null; limit: number }): Promise<JobRowSource[]> {
+    const before = q.before ?? MAX_SEQ;
+    if (q.kinds) {
+      return this.prisma.$queryRaw<JobRowSource[]>`/* jobs-by-kind */
+        SELECT j.* FROM unnest(${q.kinds}::text[]) AS k(kind) CROSS JOIN unnest(${q.states ?? ALL_STATES}::text[]) AS s(state)
+         CROSS JOIN LATERAL (
+           SELECT ${JOB_COLUMNS} FROM tally_jobs t
+            WHERE (t."companyId", t.mode, t.kind, t.state, t.seq) < (${companyId}, ${mode}::"TallyMode", k.kind::"TallyJobKind", s.state::"TallyJobState", ${before}::bigint)
+              AND (t."companyId", t.mode, t.kind, t.state) >= (${companyId}, ${mode}::"TallyMode", k.kind::"TallyJobKind", s.state::"TallyJobState")
+            ORDER BY t."companyId" DESC, t.mode DESC, t.kind DESC, t.state DESC, t.seq DESC LIMIT ${q.limit}::int) j
+         ORDER BY j.seq DESC LIMIT ${q.limit}::int`;
+    }
+    if (q.states) {
+      return this.prisma.$queryRaw<JobRowSource[]>`/* jobs-by-state */
+        SELECT j.* FROM unnest(${q.states}::text[]) AS s(state)
+         CROSS JOIN LATERAL (
+           SELECT ${JOB_COLUMNS} FROM tally_jobs t
+            WHERE (t."companyId", t.mode, t.state, t.seq) < (${companyId}, ${mode}::"TallyMode", s.state::"TallyJobState", ${before}::bigint)
+              AND (t."companyId", t.mode, t.state) >= (${companyId}, ${mode}::"TallyMode", s.state::"TallyJobState")
+            ORDER BY t."companyId" DESC, t.mode DESC, t.state DESC, t.seq DESC LIMIT ${q.limit}::int) j
+         ORDER BY j.seq DESC LIMIT ${q.limit}::int`;
+    }
+    return this.prisma.$queryRaw<JobRowSource[]>`/* jobs-newest */
+      SELECT ${JOB_COLUMNS} FROM tally_jobs t
+       WHERE (t."companyId", t.mode, t.seq) < (${companyId}, ${mode}::"TallyMode", ${before}::bigint) AND (t."companyId", t.mode) >= (${companyId}, ${mode}::"TallyMode")
+       ORDER BY t."companyId" DESC, t.mode DESC, t.seq DESC LIMIT ${q.limit}::int`;
+  }
+
+  /** The console's queue order: masters first, then by seq, across the waiting states, each one range of [companyId, mode, state, lane, seq]. */
+  private queuePage(companyId: string, mode: TallyMode, after: { lane: TallyLane; seq: bigint } | null, limit: number): Promise<JobRowSource[]> {
+    const lane = after?.lane ?? 'MASTER';
+    const seq = after?.seq ?? BigInt(0);
+    return this.prisma.$queryRaw<JobRowSource[]>`/* queue-page */
+      SELECT j.* FROM unnest(${['QUEUED', 'HELD', 'SENDING']}::text[]) AS s(state)
+       CROSS JOIN LATERAL (
+         SELECT ${JOB_COLUMNS} FROM tally_jobs t
+          WHERE (t."companyId", t.mode, t.state, t.lane, t.seq) > (${companyId}, ${mode}::"TallyMode", s.state::"TallyJobState", ${lane}::"TallyLane", ${seq}::bigint)
+            AND (t."companyId", t.mode, t.state) <= (${companyId}, ${mode}::"TallyMode", s.state::"TallyJobState")
+          ORDER BY t."companyId", t.mode, t.state, t.lane, t.seq LIMIT ${limit}::int) j
+       ORDER BY j.lane, j.seq LIMIT ${limit}::int`;
+  }
+
+  /** The needs-a-person list, oldest first, each state one range of [companyId, mode, state, seq]. */
+  private personPage(companyId: string, mode: TallyMode, after: bigint, limit: number): Promise<JobRowSource[]> {
+    return this.prisma.$queryRaw<JobRowSource[]>`/* person-page */
+      SELECT j.* FROM unnest(${PERSON_STATES}::text[]) AS s(state)
+       CROSS JOIN LATERAL (
+         SELECT ${JOB_COLUMNS} FROM tally_jobs t
+          WHERE (t."companyId", t.mode, t.state, t.seq) > (${companyId}, ${mode}::"TallyMode", s.state::"TallyJobState", ${after}::bigint)
+            AND (t."companyId", t.mode, t.state) <= (${companyId}, ${mode}::"TallyMode", s.state::"TallyJobState")
+          ORDER BY t."companyId", t.mode, t.state, t.seq LIMIT ${limit}::int) j
+       ORDER BY j.seq LIMIT ${limit}::int`;
+  }
+
+  /** The jobs of a range of document dates, newest document first; a state or kind is checked row by row inside the dates. */
+  private datedPage(range: JobRange, q: { states: TallyJobState[] | null; kinds: TallyJobKind[] | null; limit: number }): Promise<JobRowSource[]> {
+    const states = q.states ? Prisma.sql` AND t.state = ANY(${q.states}::text[]::"TallyJobState"[])` : Prisma.empty;
+    const kinds = q.kinds ? Prisma.sql` AND t.kind = ANY(${q.kinds}::text[]::"TallyJobKind"[])` : Prisma.empty;
+    return this.prisma.$queryRaw<JobRowSource[]>`/* jobs-by-date */
+      SELECT ${JOB_COLUMNS} FROM tally_jobs t WHERE ${jobBounds(range)}${states}${kinds}
+       ORDER BY ${jobOrder(range)} LIMIT ${q.limit}::int`;
+  }
+
+  /**
+   * GET /tally/jobs: job rows newest first by seq, or by document date inside from/to, filtered by state, lane and kind, or one
+   * of the console's lists (`view`, which takes no dates); `cursor` continues.
+   */
+  async listJobs(companyId: string, q: JobsListQuery, inMode?: TallyMode): Promise<Page<ReturnType<typeof jobRow>>> {
+    const mode = inMode ?? this.connections.modeOf(await this.connections.active(companyId));
     const limit = q.limit ?? 25;
-    const order = 'desc' as const;
-    const where: Prisma.TallyJobWhereInput = {
-      companyId, mode,
-      ...(q.state?.length ? { state: { in: q.state as TallyJobState[] } } : {}),
-      ...(q.lane ? { lane: q.lane as TallyLane } : {}),
-      ...(q.kind?.length ? { kind: { in: q.kind as TallyJobKind[] } } : {}),
-    };
-    const position = q.cursor ? decodeCursor(q.cursor, 'seq', order) : null;
-    const rows = await this.prisma.tallyJob.findMany({
-      where: position ? { AND: [where, keysetWhere('seq', position, order, (v) => BigInt(v)) as unknown as Prisma.TallyJobWhereInput] } : where,
-      orderBy: orderByKeyset('seq', order) as unknown as Prisma.TallyJobOrderByWithRelationInput[],
-      take: limit + 1,
-      select: JOB_ROW_SELECT,
-    });
-    const page = cursorPage(rows, limit, 'seq', order, (r) => String(r.seq));
+    let rows: JobRowSource[];
+    let sortBy = 'seq';
+    let order: 'asc' | 'desc' = 'desc';
+    let valueOf = (r: JobRowSource) => String(r.seq);
+    if (q.view && datedRange(q)) throw new BadRequestException({ error: ERROR_CODES.VALIDATION_FAILED, message: 'from and to go with state, lane and kind, not with a view.' });
+    if (q.view === 'queue') {
+      sortBy = 'lane';
+      order = 'asc';
+      valueOf = (r) => `${r.lane}:${r.seq}`;
+      const position = q.cursor ? decodeCursor(q.cursor, sortBy, order) : null;
+      const [lane, seq] = position ? String(position.value).split(':') : [];
+      if (position && ((lane !== 'MASTER' && lane !== 'VOUCHER') || !/^\d{1,19}$/.test(seq ?? ''))) throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
+      rows = await this.queuePage(companyId, mode, position ? { lane: lane as TallyLane, seq: BigInt(seq) } : null, limit + 1);
+    } else if (q.view === 'not-checked') {
+      // On its own small index: the few that could not be read again after a stop
+      const position = q.cursor ? decodeCursor(q.cursor, sortBy, order) : null;
+      rows = await this.prisma.tallyJob.findMany({
+        where: { companyId, mode, notCheckedSince: { not: null }, state: { in: ['SYNCED', 'VERIFIED'] }, ...(position ? { seq: { lt: seqOf(position.value) } } : {}) },
+        orderBy: [{ companyId: 'desc' }, { mode: 'desc' }, { seq: 'desc' }],
+        take: limit + 1,
+        select: JOB_ROW_SELECT,
+      });
+    } else if (q.view === 'needs-person') {
+      order = 'asc';
+      const position = q.cursor ? decodeCursor(q.cursor, sortBy, order) : null;
+      rows = await this.personPage(companyId, mode, position ? seqOf(position.value) : BigInt(0), limit + 1);
+    } else {
+      const place = this.newestFirst(companyId, mode, q);
+      ({ sortBy, valueOf } = place);
+      const kinds = q.kind?.length ? (q.kind as TallyJobKind[]) : null;
+      // A lane is its kinds: masters are four, vouchers the rest
+      const ofLane = q.lane ? ALL_KINDS.filter((k) => laneOf(k) === q.lane) : null;
+      // Recent: what went, was replaced or settled, and what was withdrawn before it went (D-N10)
+      const states = q.view === 'recent' ? SERIES_DONE_STATES : q.state?.length ? (q.state as TallyJobState[]) : null;
+      const wanted = q.view === 'recent' ? null : kinds && ofLane ? kinds.filter((k) => ofLane.includes(k)) : kinds ?? ofLane;
+      if (wanted && !wanted.length) rows = [];
+      else if (datedRange(q)) rows = await this.datedPage(place.range, { states, kinds: wanted, limit: limit + 1 });
+      else rows = await this.jobsPage(companyId, mode, { states, kinds: wanted, before: place.range.before.seq, limit: limit + 1 });
+    }
+    const page = cursorPage(rows, limit, sortBy, order, valueOf);
     return { ...page, items: page.items.map(jobRow) };
   }
 
-  /** GET /tally/differences: difference views newest first by (foundAt, id), filtered by state and kind; `cursor` continues. */
-  async listDifferences(companyId: string, q: DifferencesListQuery) {
-    const mode = this.connections.modeOf(await this.connections.active(companyId));
+  /**
+   * GET /tally/differences: difference views newest first by (foundAt, id), filtered by state, kind, how and when (from/to on
+   * foundAt) it was found; `cursor` continues. Each state (and kind) asked for is one range of its index, read by itself and merged.
+   */
+  async listDifferences(companyId: string, q: DifferencesListQuery, inMode?: TallyMode): Promise<Page<ReturnType<typeof diffView>>> {
+    const mode = inMode ?? this.connections.modeOf(await this.connections.active(companyId));
     const limit = q.limit ?? 25;
     const order = 'desc' as const;
-    const where: Prisma.TallyDifferenceWhereInput = {
-      companyId, mode,
-      ...(q.state?.length ? { state: { in: q.state as TallyDifference['state'][] } } : {}),
-      ...(q.kind?.length ? { kind: { in: q.kind as TallyDifference['kind'][] } } : {}),
-    };
     const position = q.cursor ? decodeCursor(q.cursor, 'foundAt', order) : null;
-    const rows = await this.prisma.tallyDifference.findMany({
-      where: position ? { AND: [where, keysetWhere('foundAt', position, order, (v) => new Date(String(v))) as unknown as Prisma.TallyDifferenceWhereInput] } : where,
-      orderBy: orderByKeyset('foundAt', order) as unknown as Prisma.TallyDifferenceOrderByWithRelationInput[],
-      take: limit + 1,
-    });
-    const page = cursorPage(rows, limit, 'foundAt', order, (r) => r.foundAt.toISOString());
-    const jobs = await this.latestVoucherJobs(companyId, mode, page.items.map((d) => d.jobRef).filter((r): r is string => !!r));
-    const names = await this.staffNames(page.items.map((d) => d.settledBy));
-    return { ...page, items: page.items.map((d) => diffView(d, d.jobRef ? jobs.get(d.jobRef) ?? null : null, names)) };
+    const foundAt = dateRange(q.from, q.to);
+    const states = q.state?.length ? (q.state as TallyDifference['state'][]) : q.kind?.length ? DIFFERENCE_STATES : [null];
+    const kinds = q.kind?.length ? (q.kind as TallyDifference['kind'][]) : [null];
+    const ranges = kinds.flatMap((kind) => states.map((state) => ({ ...(kind ? { kind } : {}), ...(state ? { state } : {}) })));
+    const read = await Promise.all(ranges.map((range) => {
+      const where: Prisma.TallyDifferenceWhereInput = { companyId, mode, ...range, ...(q.foundBy ? { foundBy: q.foundBy as TallyDifference['foundBy'] } : {}), ...(q.cause ? { cause: q.cause } : {}), ...(foundAt ? { foundAt } : {}) };
+      return this.prisma.tallyDifference.findMany({
+        where: position ? { AND: [where, keysetWhere('foundAt', position, order, (v) => new Date(String(v))) as unknown as Prisma.TallyDifferenceWhereInput] } : where,
+        orderBy: orderByKeyset('foundAt', order) as unknown as Prisma.TallyDifferenceOrderByWithRelationInput[],
+        take: limit + 1,
+      });
+    }));
+    const rows = read.flat().sort((a, b) => b.foundAt.getTime() - a.foundAt.getTime() || (a.id < b.id ? 1 : -1));
+    const page = cursorPage(rows.slice(0, limit + 1), limit, 'foundAt', order, (r) => r.foundAt.toISOString());
+    return { ...page, items: await this.diffViews(companyId, mode, page.items) };
   }
 
-  /** The company's TallyMapping and its overrides (bank labels masked). */
+  /** Both sides of each difference, with when each was read and the app's change that waits: a few reads for the page. */
+  private async diffViews(companyId: string, mode: TallyMode, diffs: TallyDifference[]) {
+    if (!diffs.length) return [];
+    const jobs = await this.judgedJobs(companyId, mode, diffs.map((d) => d.jobRef).filter((r): r is string => !!r));
+    const linkIds = [...new Set(diffs.map((d) => d.voucherLinkId))];
+    const links = new Map((await this.prisma.tallyVoucherLink.findMany({ where: { id: { in: linkIds } }, take: linkIds.length, select: { id: true, foreignRef: true, lastReadAt: true, deleted: true, mark: true } })).map((l) => [l.id, l]));
+    const waitingIds = [...new Set(diffs.map((d) => d.waitingJobId).filter((w): w is string => !!w))];
+    const waiting = new Map((waitingIds.length ? await this.prisma.tallyJob.findMany({ where: { id: { in: waitingIds } }, take: waitingIds.length }) : []).map((j) => [j.id, j]));
+    const names = await this.staffNames(diffs.map((d) => d.settledBy));
+    return diffs.map((d) => {
+      const job = d.jobRef ? jobs.get(d.jobRef) ?? null : null;
+      const change = d.waitingJobId ? waiting.get(d.waitingJobId) ?? null : null;
+      // The waiting change is the latest job: the app's side shown is what was last agreed, and the change beside it
+      return diffView(d, job && change && job.id === change.id && d.agreed ? ({ ...job, compareTo: d.agreed } as TallyJob) : job, names, { link: links.get(d.voucherLinkId) ?? null, waiting: change });
+    });
+  }
+
+  /** GET /tally/nightly: runs newest first by (at, id), or those of from/to (at). */
+  async listNightly(companyId: string, q: DatedQuery, inMode?: TallyMode) {
+    const mode = inMode ?? this.connections.modeOf(await this.connections.active(companyId));
+    const limit = q.limit ?? 25;
+    const position = q.cursor ? decodeCursor(q.cursor, 'at', 'desc') : null;
+    const at = dateRange(q.from, q.to);
+    const after = position ? [keysetWhere('at', position, 'desc', (v) => new Date(String(v))) as Prisma.TallyNightlyRunWhereInput] : [];
+    const rows = await this.prisma.tallyNightlyRun.findMany({
+      where: { companyId, mode, ...(at ? { at } : {}), AND: after },
+      orderBy: [{ at: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+    });
+    const page = cursorPage(rows, limit, 'at', 'desc', (r) => r.at.toISOString());
+    return { ...page, items: page.items.map((n) => ({ ...n, at: fmtAt(n.at), finishedAt: fmtAt(n.finishedAt), windowFrom: fromDbDate(n.windowFrom) })) };
+  }
+
+  /** GET /tally/series: each series and year's expected next number, with how many jobs wait in it. */
+  async listSeries(companyId: string, q: PageQuery, inMode?: TallyMode) {
+    const mode = inMode ?? this.connections.modeOf(await this.connections.active(companyId));
+    const limit = q.limit ?? 25;
+    const position = q.cursor ? decodeCursor(q.cursor, 'seriesKey', 'asc') : null;
+    const [key, fy] = position ? [String(position.value), position.id] : [null, null];
+    const rows = await this.prisma.seriesExpected.findMany({
+      where: { companyId, mode, ...(key ? { seriesKey: { gte: key }, OR: [{ seriesKey: { gt: key } }, { seriesKey: key, fy: { gt: fy! } }] } : {}) },
+      orderBy: [{ companyId: 'asc' }, { mode: 'asc' }, { seriesKey: 'asc' }, { fy: 'asc' }],
+      take: limit + 1,
+    });
+    const items = rows.slice(0, limit);
+    const held = await Promise.all(items.map((s) => this.prisma.tallyJob.count({ where: { companyId, mode, seriesKey: s.seriesKey, seriesFy: s.fy, state: 'HELD', action: 'CREATE' }, take: COUNT_CAP })));
+    const last = items[items.length - 1];
+    return {
+      items: items.map((s, i) => ({ seriesKey: s.seriesKey, fy: s.fy, expectedNext: s.expectedNext, held: held[i] })),
+      pagination: { limit, totalItems: null as number | null },
+      nextCursor: rows.length > limit && last ? encodeCursor({ value: last.seriesKey, id: last.fy }, 'seriesKey', 'asc') : null,
+    };
+  }
+
+  /** GET /tally/voucher-types: the types as Tally holds them, by name. */
+  async listVoucherTypes(companyId: string, q: PageQuery) {
+    const limit = q.limit ?? 25;
+    const position = q.cursor ? decodeCursor(q.cursor, 'nameKey', 'asc') : null;
+    const rows = await this.prisma.tallyVoucherType.findMany({
+      where: { companyId, ...(position ? { nameKey: { gt: String(position.value) } } : {}) },
+      orderBy: [{ companyId: 'asc' }, { nameKey: 'asc' }],
+      take: limit + 1,
+    });
+    const items = rows.slice(0, limit);
+    const last = items[items.length - 1];
+    return {
+      items: items.map((t) => ({ name: t.name, parent: t.parent, series: t.series, unsafe: t.unsafe, seenAt: fmtAt(t.seenAt) })),
+      pagination: { limit, totalItems: null as number | null },
+      nextCursor: rows.length > limit && last ? encodeCursor({ value: last.nameKey, id: last.nameKey }, 'nameKey', 'asc') : null,
+    };
+  }
+
+  /** GET /tally/pull: what is read from Tally in this epoch, in the order each was first asked. */
+  async listPull(companyId: string, q: PageQuery) {
+    const conn = await this.connections.active(companyId);
+    const limit = q.limit ?? 25;
+    const position = q.cursor ? decodeCursor(q.cursor, 'id', 'asc') : null;
+    const rows = await this.prisma.tallyPullCursor.findMany({
+      where: { companyId, mode: this.connections.modeOf(conn), epoch: conn?.epoch ?? 0, ...(position ? { id: { gt: position.id } } : {}) },
+      orderBy: [{ companyId: 'asc' }, { mode: 'asc' }, { epoch: 'asc' }, { id: 'asc' }],
+      take: limit + 1,
+    });
+    const page = cursorPage(rows, limit, 'id', 'asc', (r) => r.id);
+    return { ...page, items: page.items.map(pullView) };
+  }
+
+  /** The company's TallyMapping. The name fixes are their own list (GET /tally/name-fixes): the newest of them are shown here. */
   async mappingView(companyId: string) {
     const row = await this.mapping.ensure(this.prisma, companyId);
-    const overrides = await this.prisma.tallyNameOverride.findMany({ where: { companyId }, orderBy: { createdAt: 'desc' }, take: 1000 });
+    const overrides = await this.prisma.tallyNameOverride.findMany({ where: { companyId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: MAPPING_FIXES + 1 });
+    const shown = overrides.slice(0, MAPPING_FIXES);
+    const last = shown[shown.length - 1];
     return {
       ...this.mapping.toData(row),
       updatedAt: fmtAt(row.updatedAt),
-      overrides: overrides.map((o) => ({
-        subjectKind: o.subjectKind,
-        subjectId: o.subjectId,
-        label: o.subjectKind === 'BANK' ? maskBank(o.tallyName) : `${o.subjectKind} ${o.subjectId}`,
-        tallyName: o.subjectKind === 'BANK' ? maskBank(o.tallyName) : o.tallyName,
-        source: o.source,
-        createdAt: fmtAt(o.createdAt),
-      })),
+      overrides: shown.map(nameFixView),
+      overridesNextCursor: overrides.length > MAPPING_FIXES && last ? encodeCursor({ value: last.createdAt.toISOString(), id: last.id }, 'createdAt', 'desc') : null,
     };
   }
 }
 
+/** The name fixes the mapping shows before its list goes on. */
+const MAPPING_FIXES = 100;
+/** Above any seq: the first page of a list by seq descending. */
+const MAX_SEQ = BigInt('9223372036854775807');
+const DIFFERENCE_STATES: TallyDifference['state'][] = ['OPEN', 'RESENT', 'ACCEPTED', 'BROUGHT_IN', 'RESOLVED', 'BRINGING_IN'];
+
+/** How far what was deleted in Tally is known: the last whole night check, and the lists the present one still waits for. */
+function deletionsView(c: Pick<FreshRow, 'deletionsTo' | 'deletionsFrom' | 'deletionsUpTo' | 'runAt' | 'lists'>) {
+  const to = fromDbDate(c.deletionsTo);
+  const from = fromDbDate(c.deletionsFrom);
+  const upTo = fromDbDate(c.deletionsUpTo);
+  // The last lists covered only what the period open in Tally showed: that is all that was checked then
+  const part = from && upTo ? `, since then only vouchers dated ${formatBusinessDate(from)} to ${formatBusinessDate(upTo)} (the period open in Tally)` : '';
+  const checked = (to ? `Deletions checked up to ${formatBusinessDate(to)}` : part ? 'Deletions not checked whole yet' : 'Deletions not checked yet') + part;
+  return { checkedTo: to, onlyFrom: from, onlyTo: upTo, listsLeft: c.lists, waitingSince: fmtAt(c.runAt), text: c.runAt ? `${checked}, ${c.lists} list${c.lists === 1 ? '' : 's'} left` : checked };
+}
+
+interface FreshRow {
+  mode: TallyMode; clientId: string | null; lastHelloAt: Date | null; counterAt: Date | null; tallyReachable: boolean; companyOpen: boolean; backup: boolean; breakerAt: Date | null; heldCode: string | null;
+  paused: boolean; recheckSince: Date | null; noCounterSince: Date | null; priorToCheck: boolean; hiddenFrom: Date | null; hiddenTo: Date | null; hiddenUntil: Date | null; deletionsFrom: Date | null; deletionsUpTo: Date | null; viewFails: unknown; names: boolean;
+  tallyVersion: string | null; deletionsTo: Date | null; runAt: Date | null; lists: number; vchCounter: bigint | null; position: bigint | null; stopped: boolean; bodies: number; differences: number; pushes: number; unchecked: number;
+}
+
+/** What of an owner is not read, since when and for how many rounds: kinds and counts, never a document. */
+function viewFailsView(raw: unknown) {
+  return Object.entries((raw ?? {}) as Record<string, { since: string; rounds: number; rows?: string[] }>)
+    .map(([what, f]) => ({ what: KIND_LABEL[what as TallyJobKind] ?? 'The whole round', since: f.since, rounds: f.rounds, documents: f.rows?.length || null }))
+    .sort((a, b) => a.since.localeCompare(b.since));
+}
+
+/** A cursor's seq, or 400: a cursor is a position, never a way to fail. */
+function seqOf(value: string | number | null): bigint {
+  const s = String(value ?? '');
+  if (!/^\d{1,19}$/.test(s)) throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
+  return BigInt(s);
+}
+
+/** "11:52" on the business zone's clock. */
+function timeOf(at: Date): string {
+  const m = wallClock(undefined, at).minutes;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+}

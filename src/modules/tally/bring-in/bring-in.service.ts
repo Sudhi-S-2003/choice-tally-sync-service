@@ -15,6 +15,7 @@ import { MappingService } from '../mapping/mapping.service';
 import { withCompanyLock } from '../queue/company-lock';
 import { QueueService } from '../queue/queue.service';
 import { OwnerReaderService } from '../sources/owner-reader.service';
+import { shownVersion } from '../console/presenters';
 
 type Db = Prisma.TransactionClient;
 type Auth = { token: string; companyId: string };
@@ -56,15 +57,21 @@ export class BringInService {
     private readonly client: OwnerCommandsClient,
   ) {}
 
-  async bringIn(companyId: string, user: RequestUser, token: string, id: string, now = new Date()): Promise<BringInResult> {
+  /** `seen`: the version of the entry the person was shown; one changed in Tally since is refused. A half-done one goes on with the steps it has. */
+  async bringIn(companyId: string, user: RequestUser, token: string, id: string, now = new Date(), seen?: string): Promise<BringInResult> {
     const d = await this.prisma.tallyDifference.findFirst({ where: { id, companyId } });
     if (!d) throw new NotFoundException({ error: ERROR_CODES.TALLY_DIFFERENCE_NOT_FOUND, message: `Difference ${id} not found.` });
     if (d.state !== 'OPEN' && d.state !== 'BRINGING_IN') throw new ConflictException({ error: ERROR_CODES.ALREADY_SETTLED, message: 'This difference was already settled.' });
     if (d.kind !== 'DIRECT') throw new ConflictException({ error: ERROR_CODES.INVALID_STATE, message: 'Only an entry made in Tally alone is brought into the app.' });
+    if (seen && d.state === 'OPEN' && seen !== shownVersion(d)) throw new ConflictException({ error: ERROR_CODES.DIFFERENCE_CHANGED, message: 'This entry was changed again in Tally since it was shown: look at it again, then choose.' });
     const conn = await this.connections.active(companyId);
     if (!conn || conn.mode !== d.mode) throw new ConflictException({ error: ERROR_CODES.INVALID_STATE, message: 'This entry was read while the connection was in another mode: it cannot be brought in now. Resolve it with a note.' });
     const link = await this.prisma.tallyVoucherLink.findUnique({ where: { id: d.voucherLinkId } });
     if (!link || link.deleted) throw new ConflictException({ error: ERROR_CODES.NO_VOUCHER, message: 'That entry is no longer in Tally.' });
+    // What Tally holds under its id now may be another voucher: a person looks at that first (P4 5.6)
+    const mismatch = await this.prisma.tallyDifference.findFirst({ where: { voucherLinkId: link.id, kind: 'IDENTITY_MISMATCH', state: 'OPEN' }, select: { id: true } });
+    if (mismatch) throw new ConflictException({ error: ERROR_CODES.INVALID_STATE, message: 'Tally now holds something else under this entry’s id: settle that difference first.' });
+    if (link.mark) throw new ConflictException({ error: ERROR_CODES.INVALID_STATE, message: 'This entry is not in Tally’s books (optional, a memorandum, or post-dated): there is nothing to bring in yet.' });
 
     await this.claim(d, now);
     try {
@@ -105,7 +112,7 @@ export class BringInService {
         if (e instanceof BringInRefused) return this.refused(d, user, e.message, null);
         throw e;
       }
-      state = { kind: plan.kind, steps: plan.steps, done: [], attempted: [], failedStep: null };
+      state = { kind: plan.kind, steps: plan.steps, done: [], attempted: [], failedStep: null, planned: parsed };
     }
     const origin = { masterId, voucherNo: parsed.number ?? null, voucherDate: parsed.date };
     const remaining = state.steps.filter((s) => !state!.done.some((x) => x.step === s.step));
@@ -146,6 +153,8 @@ export class BringInService {
     await withCompanyLock(this.prisma, conn.companyId, async (db) => {
       // Only from BRINGING_IN: a difference settled meanwhile (a lease that ran out) is not overwritten
       const res = await db.tallyDifference.updateMany({ where: { id: d.id, state: 'BRINGING_IN' }, data: { state: 'BROUGHT_IN', docNo, refusedReason: null, settledBy: user.id, settledAt: now, bringIn: state as unknown as Prisma.InputJsonValue } });
+      // Brought in: its effect is in the app's own figures now (P4 section 7)
+      if (res.count) await db.tallyPendingEffect.deleteMany({ where: { differenceId: d.id } });
       if (res.count !== 1) throw settledMeanwhile();
       await this.audit.log(db, conn.companyId, user, TALLY_AUDIT.BROUGHT_IN, `${docNo ?? made?.docId ?? d.number ?? d.voucherType} brought in from Tally voucher ${parsed.number ?? masterId} (${parsed.voucherType}): already in Tally, never queued back.`, {
         differenceId: d.id, docNo, docId: made?.docId ?? null, ref: made?.docId ? refOf(state!.kind, made.docId) : null,
@@ -301,6 +310,9 @@ export class BringInService {
         const h = [...book.heads.values()].sort((x, y) => Number(x.active === false) - Number(y.active === false)).find((x) => names.head(x, x.head_id) === ledger);
         return h ? { id: h.head_id, name: h.name } : null;
       },
+      // D-N7: a type of Tally's own is told by its parent, from the voucher types last read (tally_voucher_types, one row by its key)
+      voucherTypeParent: async (name) =>
+        (await this.prisma.tallyVoucherType.findUnique({ where: { companyId_nameKey: { companyId, nameKey: name.toLowerCase() } }, select: { parent: true } }))?.parent ?? null,
     };
   }
 

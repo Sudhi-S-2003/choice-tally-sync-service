@@ -1,11 +1,15 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Prisma, TallyConnection, TallyMapping } from '@prisma/client';
 import { defaultMapping, unitsFromTally } from '../domain/mapping';
-import { istDate } from '../domain/rules';
+import { businessToday } from '../../../common/utils/date.util';
 import type { Book, MappingData, NameOverride, TallyMode } from '../domain/types';
 import { OwnerReaderService } from '../sources/owner-reader.service';
 
 type Db = Prisma.TransactionClient;
+
+/** Names read in one statement. */
+const NAMES_PAGE = 1000;
 
 /** Tally's master list, once the agent has uploaded it: empty sets mean "not known yet", and nothing is checked against them. */
 export interface KnownNames {
@@ -20,7 +24,12 @@ export interface KnownNames {
  */
 @Injectable()
 export class MappingService {
-  constructor(private readonly owners: OwnerReaderService) {}
+  /** S2-7: a ledger alteration with no default credit period clears the one Tally holds (Book.clearCreditPeriod). */
+  private readonly clearCreditPeriod: boolean;
+
+  constructor(private readonly owners: OwnerReaderService, @Optional() config?: ConfigService) {
+    this.clearCreditPeriod = (config?.get<string>('TALLY_CLEAR_CREDIT_PERIOD') ?? 'true') !== 'false';
+  }
 
   async ensure(db: Db, companyId: string): Promise<TallyMapping> {
     const found = await db.tallyMapping.findUnique({ where: { companyId } });
@@ -56,17 +65,40 @@ export class MappingService {
       units: arr(row.units, d.units),
       backupWindows: arr(row.backupWindows, d.backupWindows),
       sendSalesCancel: row.sendSalesCancel,
+      typeCheck: row.typeCheck,
     };
   }
 
+  /** Every name override of a company, NAMES_PAGE a statement on its unique key. One per master a person or this service named. */
   async overrides(db: Db, companyId: string): Promise<NameOverride[]> {
-    return db.tallyNameOverride.findMany({ where: { companyId }, select: { subjectKind: true, subjectId: true, tallyName: true } });
+    const out: NameOverride[] = [];
+    let after: NameOverride | null = null;
+    for (;;) {
+      const page: NameOverride[] = await db.tallyNameOverride.findMany({
+        where: { companyId, ...(after ? { subjectKind: { gte: after.subjectKind }, OR: [{ subjectKind: { gt: after.subjectKind } }, { subjectKind: after.subjectKind, subjectId: { gt: after.subjectId } }] } : {}) },
+        orderBy: [{ companyId: 'asc' }, { subjectKind: 'asc' }, { subjectId: 'asc' }],
+        take: NAMES_PAGE,
+        select: { subjectKind: true, subjectId: true, tallyName: true },
+      });
+      out.push(...page);
+      if (page.length < NAMES_PAGE) return out;
+      after = page[page.length - 1];
+    }
   }
 
+  /** Tally's ledger, item and unit names, NAMES_PAGE a statement on the primary key: names only, as many as there are masters. */
   async known(db: Db, companyId: string): Promise<KnownNames> {
-    const rows = await db.tallyMasterName.findMany({ where: { companyId }, select: { type: true, name: true } });
-    const pick = (t: string) => new Set(rows.filter((r) => r.type === t).map((r) => r.name));
-    return { ledgers: pick('LEDGER'), items: pick('STOCKITEM'), units: pick('UNIT') };
+    const read = async (type: 'LEDGER' | 'STOCKITEM' | 'UNIT') => {
+      const names = new Set<string>();
+      let after = '';
+      for (;;) {
+        const page = await db.tallyMasterName.findMany({ where: { companyId, type, name: { gt: after } }, orderBy: [{ companyId: 'asc' }, { type: 'asc' }, { name: 'asc' }], take: NAMES_PAGE, select: { name: true } });
+        for (const r of page) names.add(r.name);
+        if (page.length < NAMES_PAGE) return names;
+        after = page[page.length - 1].name;
+      }
+    };
+    return { ledgers: await read('LEDGER'), items: await read('STOCKITEM'), units: await read('UNIT') };
   }
 
   /**
@@ -97,7 +129,9 @@ export class MappingService {
       godowns: base.godowns,
       banks: base.banks,
       heads: base.heads,
-      today: istDate(now),
+      priceLevels: base.priceLevels,
+      today: businessToday(undefined, now),
+      clearCreditPeriod: this.clearCreditPeriod,
     };
   }
 }

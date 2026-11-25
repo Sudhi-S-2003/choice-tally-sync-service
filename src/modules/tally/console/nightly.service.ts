@@ -1,24 +1,27 @@
 import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Prisma, TallyConnection, TallyJob, TallyNightlyRun, TallyReadRequest } from '@prisma/client';
+import { ConfigService } from '@nestjs/config';
+import { Prisma, TallyConnection, TallyJob, TallyNightlyRun, TallyPullCursor, TallyReadRequest } from '@prisma/client';
 import { ERROR_CODES } from '../../../common/constants/business.constants';
 import { RequestUser } from '../../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
+import { AlertsService } from '../alerts/alerts.service';
 import { TALLY_AUDIT, TallyAuditService } from '../audit/tally-audit.service';
 import { ConnectionsService } from '../connections/connections.service';
 import { round2, round3 } from '../domain/calc';
 import { Names } from '../domain/mapping';
-import {
-  buckets, CauseBook, causeFor, Effects, exportDates, isClean, SPLIT_NOTE, NightlyItemRow, NightlyPartyRow, NightlyVoucherRow, readVouchers, sameVoucher,
-} from '../domain/reconcile';
-import { istDate, OPEN_DIFFERENCE_STATES, PENDING_STATES } from '../domain/rules';
-import type { ExportedVoucher } from '../domain/tally-reply';
+import { causeKey, CauseTally, isClean, monthsBetween, NightlyItemRow, NightlyPartyRow, NightlyVoucherRow } from '../domain/reconcile';
+import { OPEN_DIFFERENCE_STATES, PENDING_STATES, TILE_ROWS } from '../domain/rules';
 import type { CustomerRow, GodownRow, ItemRow, SupplierRow } from '../domain/types';
-import { ParsedVoucher, voucherTotal } from '../domain/xml';
+import { ParsedVoucher } from '../domain/xml';
 import { MappingService } from '../mapping/mapping.service';
-import { withCompanyLock, withNamedLock } from '../queue/company-lock';
-import { toDbDate } from '../queue/queue.service';
+import { QueueService } from '../queue/queue.service';
+import { withCompanyLock } from '../queue/company-lock';
+import { addDays, addMonths, businessDateOf, businessToday, fromDbDate, startOfBusinessDay, toDbDate } from '../../../common/utils/date.util';
+import { DayTotalsService } from '../pull/day-totals.service';
+import { FIRST_DAY, LAST_DAY } from '../pull/period';
+import { PullRequestsService } from '../pull/requests.service';
 import { ReconcileService } from '../reads/reconcile.service';
-import { CustomerBalanceRow, ItemQuantityRow, OwnerReaderService, SupplierBalanceRow } from '../sources/owner-reader.service';
+import { OwnerReaderService, PAGE } from '../sources/owner-reader.service';
 import { parsedOf } from './presenters';
 
 type Db = Prisma.TransactionClient;
@@ -26,55 +29,57 @@ type Actor = RequestUser | { id: string; roleCode?: string | null };
 
 /** Vouchers compared by day for the last 31 days; balances and quantities from the sync start (README decision 14, approved). */
 const WINDOW_DAYS = 31;
-/** A run waits for the agent's exports this long, then fails with the reason. */
+/** A run a person asked for waits for Tally's lists this long, then fails with the reason. */
 const MAX_WAIT_MS = 2 * 60 * 60 * 1000;
-const DAY_MS = 24 * 60 * 60 * 1000;
+/** The night's own run waits on (the Tally PC may be off at night): said once after this long, given up after a week. */
+const LATE_MS = 3 * 24 * 60 * 60 * 1000;
+const GIVE_UP_MS = 7 * 24 * 60 * 60 * 1000;
+/** What a run whose lists are late is called in the house alert. */
+const UNFINISHED = 'NIGHT_CHECK_UNFINISHED';
+/** A run whose lists are in is worked to the end; one that is still not at its end by the next morning is given up. */
+const MAX_WORK_MS = 12 * 60 * 60 * 1000;
 /** Only the latest runs per company are kept (business logic section 12). */
 const KEEP_RUNS = 30;
 /** The run's own lists are capped so one row stays a reasonable size. */
 const MAX_ROWS = 2000;
-const CHUNK = 300;
-/** Jobs and voucher links are read this many rows a statement, by keyset. */
-const PAGE_ROWS = 1000;
+/** After a restore, a change this near the counter first heard may be one that was made since: it is looked for only where the lists show its date. */
+const FLOOR_MARGIN = BigInt(100);
+/** Links checked against the stage, and jobs and differences read for the causes, in one statement. */
+const LINKS_PAGE = 1000;
+const CAUSE_PAGE = 500;
 const PRUNE_BATCH = 100;
-const RESOLVED_NOTE = 'Resolved with a note: ';
+/** A company has some tens of voucher types; a run asks for one list per type, or per type and month. */
+const MAX_TYPES = 500;
+const MAX_REQUESTS = 5000;
+/** One pod works a report out at a time; another may once this passes. */
+const REPORT_CLAIM_MS = 10 * 60 * 1000;
 const SYSTEM = 'system';
 
-const chunks = <T>(xs: T[], n = CHUNK): T[][] => {
-  const out: T[][] = [];
-  for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n));
-  return out;
-};
-const day = (d: Date) => d.toISOString().slice(0, 10);
+/** Coverage of a run's lists: every date Tally listed (null), or the months asked of a type over 10,000. By lower-case type name. */
+type Coverage = Map<string, Set<string> | null>;
 
-/** What the owners hold, read before the company's lock is taken. A part that could not be read is named in `skipped`. */
-interface OwnerSide {
-  customers: CustomerRow[];
-  customerBalances: Map<string, CustomerBalanceRow>;
-  suppliers: SupplierRow[];
-  supplierBalances: Map<string, SupplierBalanceRow>;
-  items: Map<string, ItemRow>;
-  quantities: ItemQuantityRow[];
-  godowns: Map<string, GodownRow>;
-  settings: Awaited<ReturnType<OwnerReaderService['loadBase']>>['settings'] | null;
-  skipped: string[];
+export interface RunOptions {
+  /** RESTORE: Tally's counters went back, so everything is listed again at once (P4 5.5). */
+  reason?: 'NIGHTLY' | 'RESTORE';
+  /** The lists may be made in office hours: a person asked, or a restore. */
+  inBudget?: boolean;
 }
 
-type LightJob = Pick<TallyJob, 'id' | 'ref' | 'seq' | 'state' | 'action' | 'docDate' | 'docNo' | 'tallyMasterId' | 'origin'>;
-const LIGHT = { id: true, ref: true, seq: true, state: true, action: true, docDate: true, docNo: true, tallyMasterId: true, origin: true } as const;
-
 /**
- * The nightly check (business logic section 12, demo reconcile.ts runNightly). A run asks the agent for every export it needs
- * and waits for them; when the last one is in, the app is compared with Tally: vouchers missing from Tally, jobs still
- * matching (VERIFIED), entries only in Tally, count and total per voucher type and date, and each party's balance and each
- * item's quantity as the ERP documents moved them since the sync start against what Tally accepted (demo runNightly: stock in
- * transit, stock assigned before its invoice and opening balances are never differences), each row with its likely cause, and the documents a person closed with a note. Runs at 02:30 India time after the
- * sweep (once across pods, under an advisory lock) and on POST /tally/nightly. Only the latest 30 runs are kept.
+ * The nightly check (business logic section 12, P4 section 6). A run asks Tally for its voucher types, then for a light list of
+ * every type (month by month when a type holds over 10,000), one request at a time. The lists land in the stage
+ * (tally_listing_rows): what differs is read whole and compared by the pull worker (pull.service.ts), what Tally no longer holds
+ * is found by an anti-join on the stage, the dirty days are counted again, and balances are sums of day rows. Nothing here holds
+ * the history in memory, and no list of ids goes to the database as bind values (faults F16, F18).
+ *
+ * Runs at 02:30 India time after the sweep (once across pods, under an advisory lock), on POST /tally/nightly, and at once when
+ * Tally's counters went back. Only the latest 30 runs are kept.
  */
 @Injectable()
 export class NightlyService {
   private readonly logger = new Logger(NightlyService.name);
-  private readonly finishing = new Map<string, Promise<void>>();
+  /** What becomes of a night check the night did not finish: PACED goes on in office hours, WAIT waits for the next night. */
+  private readonly missedNight: 'PACED' | 'WAIT';
 
   constructor(
     private readonly prisma: PrismaService,
@@ -83,118 +88,407 @@ export class NightlyService {
     private readonly reconcile: ReconcileService,
     private readonly owners: OwnerReaderService,
     private readonly mapping: MappingService,
-  ) {}
+    private readonly requests: PullRequestsService,
+    private readonly totals: DayTotalsService,
+    private readonly queue: QueueService,
+    private readonly alerts: AlertsService,
+    config: ConfigService,
+  ) {
+    this.missedNight = config.get<string>('TALLY_MISSED_NIGHT', 'PACED').trim().toUpperCase() === 'WAIT' ? 'WAIT' : 'PACED';
+  }
 
-  /** POST /tally/nightly: a run now. */
+  // ---------------------------------------------------------------------------
+  // Starting and giving up
+  // ---------------------------------------------------------------------------
+
+  /**
+   * POST /tally/nightly: a run now. A person asked, so its lists may be made in office hours too. When the night's own run still
+   * waits for the evening (Tally was closed at night), it is that run that goes on now.
+   */
   async start(companyId: string, user: Actor, now = new Date()) {
     const conn = await this.connections.active(companyId);
     if (!conn) throw new NotFoundException({ error: ERROR_CODES.CONNECTION_NOT_FOUND, message: 'No connection is paired for this company.' });
-    const out = await this.prisma.$transaction((db) => this.create(db, conn, user, now));
-    if (!out) throw new ConflictException({ error: ERROR_CODES.NIGHTLY_RUNNING, message: 'A nightly check is already waiting for Tally.' });
-    return out;
+    const res = await withCompanyLock(this.prisma, companyId, async (db) => (await this.create(db, conn, user, now, { inBudget: true })) ?? this.now(db, conn, user, now), { wait: true });
+    if (!res.ran || !res.value) throw new ConflictException({ error: ERROR_CODES.NIGHTLY_RUNNING, message: 'A nightly check is already waiting for Tally.' });
+    return res.value;
+  }
+
+  /** The waiting run's reads that wait for the end of the office hours are let through. Null when none does. */
+  private async now(db: Db, conn: TallyConnection, user: Actor, at: Date) {
+    if (!this.requests.inOfficeHours(at)) return null;
+    const run = await db.tallyNightlyRun.findFirst({ where: { companyId: conn.companyId, mode: conn.mode, state: 'WAITING_FOR_TALLY' }, orderBy: { at: 'desc' } });
+    if (!run) return null;
+    if (run.inBudget) return null;
+    await db.tallyNightlyRun.update({ where: { id: run.id }, data: { inBudget: true } });
+    const res = await db.tallyReadRequest.updateMany({ where: { runId: run.id, state: { in: ['PENDING', 'LEASED'] } }, data: { inBudget: true } });
+    await this.audit.log(db, conn.companyId, user, TALLY_AUDIT.NIGHTLY, 'The waiting check with Tally was asked for now, in office hours.', { runId: run.id });
+    return { runId: run.id, state: run.state, requests: res.count };
   }
 
   /**
-   * The scheduled run, after the 02:30 sweep: once per company and Indian day, whichever pod gets there first. Null when it
-   * already ran today or another pod is starting it.
+   * The scheduled run, after the 02:30 sweep: once per company and Indian day, whichever pod gets there first (the company's lock).
+   * Null when it already ran today or a run is waiting.
    */
   async startScheduled(conn: TallyConnection, now = new Date()) {
-    const res = await withNamedLock(this.prisma, `tally-nightly:${conn.companyId}`, async (db) => {
-      const dayStart = new Date(`${istDate(now)}T00:00:00+05:30`);
-      if (await db.tallyNightlyRun.count({ where: { companyId: conn.companyId, by: SYSTEM, at: { gte: dayStart } } })) return null;
-      return this.create(db, conn, { id: SYSTEM }, now);
-    }, { wait: false });
+    const res = await withCompanyLock(this.prisma, conn.companyId, async (db) => {
+      // Today on the business zone's clock, and the instant it started there (date.util): never a fixed offset
+      const dayStart = startOfBusinessDay(businessToday(undefined, now));
+      if (await db.tallyNightlyRun.findFirst({ where: { companyId: conn.companyId, mode: conn.mode, by: SYSTEM, at: { gte: dayStart } }, select: { id: true } })) return null;
+      return this.create(db, conn, { id: SYSTEM }, now, {});
+    }, { wait: true });
     return res.ran ? res.value : null;
   }
 
-  /** A run and its read requests. No agent: saved FAILED at once. Null when a run is already waiting. */
-  private async create(db: Db, conn: TallyConnection, user: Actor, now: Date) {
+  /** A run and its first request. No agent: saved FAILED at once. Null when a run is already waiting. */
+  async create(db: Db, conn: TallyConnection, user: Actor, now: Date, opts: RunOptions) {
     const companyId = conn.companyId;
-    if (await db.tallyNightlyRun.findFirst({ where: { companyId, mode: conn.mode, state: 'WAITING_FOR_TALLY' } })) return null;
-    const today = istDate(now);
-    const windowFrom = istDate(new Date(toDbDate(today).getTime() - (WINDOW_DAYS - 1) * DAY_MS));
+    const waiting = await db.tallyNightlyRun.findFirst({ where: { companyId, mode: conn.mode, state: 'WAITING_FOR_TALLY' }, orderBy: { at: 'desc' } });
+    // One begun before the pairing changed, or Tally went back, will get no list: it gives way
+    if (waiting && waiting.epoch !== conn.epoch) await this.fail(db, waiting, 'The connection changed while the check waited for Tally.', now);
+    else if (waiting) return null;
+    const windowFrom = addDays(businessToday(undefined, now), -(WINDOW_DAYS - 1));
     const empty = { compared: {}, vouchers: [], parties: [], items: [] } as const;
-    if (!this.connections.agentAlive(conn, now)) {
-      const r = await db.tallyNightlyRun.create({ data: { companyId, mode: conn.mode, state: 'FAILED', by: user.id, at: now, windowFrom: toDbDate(windowFrom), ...empty, failedReason: 'No agent connected.', finishedAt: now } });
+    // The night's own run waits for the agent; a person is told at once
+    const waits = opts.reason === 'RESTORE' || (user.id === SYSTEM && !!conn.clientId);
+    if (!waits && !this.connections.agentAlive(conn, now)) {
+      const r = await db.tallyNightlyRun.create({ data: { companyId, mode: conn.mode, epoch: conn.epoch, state: 'FAILED', by: user.id, at: now, windowFrom: toDbDate(windowFrom), ...empty, failedReason: 'No agent connected.', finishedAt: now } });
       await this.audit.log(db, companyId, user, TALLY_AUDIT.NIGHTLY, 'Nightly check could not start: no agent connected.', { runId: r.id });
       await this.prune(db, companyId);
       return { runId: r.id, state: r.state, requests: 0 };
     }
-    const r = await db.tallyNightlyRun.create({ data: { companyId, mode: conn.mode, state: 'WAITING_FOR_TALLY', by: user.id, at: now, windowFrom: toDbDate(windowFrom), ...empty } });
-    // The window's vouchers in one range: an export too large for an upload is asked for again in halves, down to one day.
-    // No closing balance or stock export: balances and quantities compare documents with what Tally accepted (demo runNightly)
-    const requests: Prisma.TallyReadRequestCreateManyInput[] = [
-      { companyId, kind: 'EXPORT_DAY', params: { from: windowFrom, to: today }, reason: 'NIGHTLY', runId: r.id },
-    ];
-    await db.tallyReadRequest.createMany({ data: requests });
-    return { runId: r.id, state: r.state, requests: requests.length };
+    const r = await db.tallyNightlyRun.create({ data: { companyId, mode: conn.mode, epoch: conn.epoch, state: 'WAITING_FOR_TALLY', by: user.id, at: now, windowFrom: toDbDate(windowFrom), ...empty, compared: { reason: opts.reason ?? 'NIGHTLY' }, inBudget: !!opts.inBudget } });
+    const cur = await this.requests.cursor(db, conn, 'NIGHT_LIST');
+    // An earlier run's rows not all cleared yet: they go now, so none is left that no cursor names
+    if (cur.runId && cur.state === 'CLEAN') await db.tallyListingRow.deleteMany({ where: { runId: cur.runId } });
+    await db.tallyPullCursor.updateMany({ where: { id: cur.id }, data: { state: 'WAITING', runId: r.id, page: BigInt(0), upper: null, rows: 0, skipped: 0, lastAt: now, parkedAt: null, alertedAt: null, attempts: 0, lastErrorCode: null } });
+    await this.requests.ask(db, conn, { kind: 'EXPORT_VOUCHER_TYPES', params: {}, reason: 'NIGHTLY', priority: 'HEAVY', inBudget: !!opts.inBudget, runId: r.id, cursorId: cur.id });
+    return { runId: r.id, state: r.state, requests: 1 };
   }
 
-  /** A run that has waited too long fails with the reason (called by the scan each round). */
+  /**
+   * A run that has waited too long (called by the scan each round). One a person asked for fails after 2 hours, with the reason. The
+   * night's own, and a restore's, wait on: the house alert once after three days, given up after a week.
+   */
   async expire(now = new Date()) {
-    const stale = await this.prisma.tallyNightlyRun.findMany({ where: { state: 'WAITING_FOR_TALLY', at: { lt: new Date(now.getTime() - MAX_WAIT_MS) } }, take: 20 });
+    const stale = await this.prisma.tallyNightlyRun.findMany({ where: { state: 'WAITING_FOR_TALLY', at: { lt: new Date(now.getTime() - MAX_WAIT_MS) } }, orderBy: { at: 'asc' }, take: 20 });
     for (const r of stale) {
-      await this.prisma.$transaction(async (db) => {
-        await db.tallyNightlyRun.update({ where: { id: r.id }, data: { state: 'FAILED', failedReason: 'Tally did not send every export within 2 hours.', finishedAt: now } });
-        await db.tallyReadRequest.updateMany({ where: { runId: r.id, state: { in: ['PENDING', 'LEASED'] } }, data: { state: 'FAILED', error: 'The nightly check gave up waiting.' } });
-        const ids = (await db.tallyReadRequest.findMany({ where: { runId: r.id }, select: { id: true } })).map((x) => x.id);
-        await db.tallyUpload.updateMany({ where: { requestId: { in: ids } }, data: { body: null, parsedAt: now, error: 'The nightly check gave up waiting.' } });
-        await this.audit.log(db, r.companyId, { id: r.by }, TALLY_AUDIT.NIGHTLY, 'Nightly check failed: Tally did not send every export within 2 hours.', { runId: r.id });
-        await this.prune(db, r.companyId);
-      });
-    }
-  }
-
-  /** An export the run needs cannot be made even at its smallest: the run fails now, with the reason. */
-  async failForExport(runId: string, reason: string, now = new Date()) {
-    await this.prisma.$transaction(async (db) => {
-      const run = await db.tallyNightlyRun.findUnique({ where: { id: runId } });
-      if (!run || run.state !== 'WAITING_FOR_TALLY') return;
-      await db.tallyReadRequest.updateMany({ where: { runId, state: { in: ['PENDING', 'LEASED'] } }, data: { state: 'FAILED', error: 'The nightly check failed: another export was too large.' } });
-      await this.fail(db, run, reason, await db.tallyReadRequest.findMany({ where: { runId } }), now);
-      await this.prune(db, run.companyId);
-    });
-  }
-
-  /** The scan's recovery: any waiting run whose exports are all in. */
-  async finishWaiting(now = new Date()) {
-    const waiting = await this.prisma.tallyNightlyRun.findMany({ where: { state: 'WAITING_FOR_TALLY' }, select: { id: true }, take: 10 });
-    for (const r of waiting) {
-      try {
-        await this.finishIfReady(r.id, now);
-      } catch (err) {
-        this.logger.warn(`Nightly run ${r.id} not compared yet: ${(err as Error).message}`);
+      // Its lists are in and being compared: only a run still waiting for Tally gives up, or one whose work parked
+      const cur = await this.prisma.tallyPullCursor.findFirst({ where: { runId: r.id, stream: 'NIGHT_LIST', tile: '' } });
+      const since = cur?.lastAt && cur.lastAt > r.at ? cur.lastAt : r.at;
+      if (cur && cur.state !== 'WAITING' && !cur.parkedAt && now.getTime() - since.getTime() < MAX_WORK_MS) continue;
+      const age = now.getTime() - r.at.getTime();
+      if (r.by !== SYSTEM) await this.prisma.$transaction((db) => this.fail(db, r, 'Tally did not send every list within 2 hours.', now));
+      else if (age >= GIVE_UP_MS) await this.prisma.$transaction((db) => this.fail(db, r, 'Tally did not send every list within 7 days.', now));
+      else if (age >= LATE_MS && !r.alertedAt) {
+        await this.prisma.$transaction(async (db) => {
+          const res = await db.tallyNightlyRun.updateMany({ where: { id: r.id, alertedAt: null }, data: { alertedAt: now } });
+          if (res.count) await this.alerts.late(db, r, UNFINISHED, now);
+        });
       }
     }
   }
 
-  /** Compares a run once every export it asked for is in. A second call while one compares waits for the same work. */
-  finishIfReady(runId: string, now = new Date()): Promise<void> {
-    const running = this.finishing.get(runId);
-    if (running) return running;
-    const p = this.finish(runId, now).finally(() => this.finishing.delete(runId));
-    this.finishing.set(runId, p);
-    return p;
+  /**
+   * A night check the night did not finish goes on in office hours (TALLY_MISSED_NIGHT=PACED): one more of its lists, when it has
+   * none under way, at the pace of any scan and after every other: no job or look-up waits, every change heard of is read, nothing
+   * stopped, and Tally answers as it should. The next night takes over what is left. Called by the scan, under the company's lock.
+   */
+  async paced(db: Db, conn: TallyConnection, now: Date): Promise<boolean> {
+    if (this.missedNight !== 'PACED' || !this.requests.inOfficeHours(now)) return false;
+    if (conn.breakerAt || conn.heldCode || conn.recheckSince || !conn.tallyReachable || !conn.companyOpen || conn.backup || conn.wrongCompany || /^slow/i.test(conn.tallyVersion ?? '')) return false;
+    const { companyId, mode, epoch } = conn;
+    const run = await db.tallyNightlyRun.findFirst({ where: { companyId, mode, state: 'WAITING_FOR_TALLY' }, orderBy: { at: 'desc' } });
+    // Its night is over
+    if (!run || run.epoch !== epoch || run.at >= this.requests.officeStart(now)) return false;
+    if (await db.tallyReadRequest.findFirst({ where: { runId: run.id, OR: [{ state: 'LEASED' }, { state: 'PENDING', inBudget: true }, { state: 'DONE', stagedAt: null }] }, select: { id: true } })) return false;
+    const next = await db.tallyReadRequest.findFirst({ where: { runId: run.id, state: 'PENDING', inBudget: false }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true } });
+    if (!next || !(await this.inStep(db, conn)) || (await this.requests.lookUpWaits(db, conn))) return false;
+    const changes = await this.requests.cursor(db, conn, 'CHANGES', '', conn.vchCounter ?? BigInt(0));
+    const main = await this.requests.cursor(db, conn, 'NIGHT_LIST');
+    if (changes.state !== 'IDLE' || !this.requests.mayScan(changes, now) || !this.requests.mayScan(main, now)) return false;
+    if (await db.tallyJob.findFirst({ where: { companyId, mode, state: { in: ['QUEUED', 'SENDING'] }, OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] }, select: { id: true } })) return false;
+    await db.tallyReadRequest.updateMany({ where: { id: next.id, state: 'PENDING' }, data: { inBudget: true } });
+    await db.tallyPullCursor.updateMany({ where: { id: main.id }, data: { lastAt: now } });
+    return true;
   }
 
-  private async finish(runId: string, now: Date) {
-    const run = await this.prisma.tallyNightlyRun.findUnique({ where: { id: runId } });
+  /** Every change of Tally's heard of has been read, the bodies wanted for it too. */
+  private async inStep(db: Db, conn: TallyConnection): Promise<boolean> {
+    const cur = await db.tallyPullCursor.findUnique({ where: { companyId_mode_epoch_stream_tile: { companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, stream: 'CHANGES', tile: '' } }, select: { position: true } });
+    if (cur && conn.vchCounter != null && cur.position < conn.vchCounter) return false;
+    return !(await db.tallyWantedBody.findFirst({ where: { companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, reason: 'CHANGES' }, select: { masterId: true } }));
+  }
+
+  /** A list the run needs cannot be made: the run fails now, with the reason. */
+  async failForExport(db: Db, runId: string, reason: string, now = new Date()) {
+    const run = await db.tallyNightlyRun.findUnique({ where: { id: runId } });
+    if (run?.state === 'WAITING_FOR_TALLY') await this.fail(db, run, reason, now);
+  }
+
+  async fail(db: Db, run: Pick<TallyNightlyRun, 'id' | 'companyId' | 'mode' | 'epoch' | 'by' | 'state'>, reason: string, now: Date) {
+    const res = await db.tallyNightlyRun.updateMany({ where: { id: run.id, state: 'WAITING_FOR_TALLY' }, data: { state: 'FAILED', failedReason: reason, finishedAt: now } });
+    if (!res.count) return;
+    await db.tallyReadRequest.updateMany({ where: { runId: run.id, state: { in: ['PENDING', 'LEASED'] } }, data: { state: 'FAILED', error: reason.slice(0, 200), doneAt: now } });
+    const ids = (await db.tallyReadRequest.findMany({ where: { runId: run.id }, orderBy: { id: 'asc' }, take: MAX_REQUESTS, select: { id: true } })).map((x) => x.id);
+    await db.tallyUpload.updateMany({ where: { requestId: { in: ids }, parsedAt: null }, data: { body: null, parsedAt: now, error: reason.slice(0, 200) } });
+    // The stage rows go a page at a time; the tiles stand where they were
+    await db.tallyPullCursor.updateMany({ where: { runId: run.id, tile: { not: '' } }, data: { state: 'IDLE' } });
+    await db.tallyPullCursor.updateMany({ where: { runId: run.id, tile: '' }, data: { state: 'CLEAN' } });
+    await this.audit.log(db, run.companyId, { id: run.by }, TALLY_AUDIT.NIGHTLY, `Nightly check failed: ${reason}`, { runId: run.id });
+    if (run.by === SYSTEM) await this.sayLate(db, run, now);
+    await this.prune(db, run.companyId);
+  }
+
+  /** The night's check failed, and none was finished for three days: the house alert, once in three days. Deletions are not found meanwhile. */
+  private async sayLate(db: Db, run: Pick<TallyNightlyRun, 'id' | 'companyId' | 'mode' | 'epoch'>, now: Date) {
+    const of = { companyId: run.companyId, mode: run.mode };
+    const done = await db.tallyNightlyRun.findFirst({ where: { ...of, state: 'DONE' }, orderBy: { at: 'desc' }, select: { at: true } });
+    const since = done ?? (await db.tallyNightlyRun.findFirst({ where: of, orderBy: { at: 'asc' }, select: { at: true } }));
+    const ago = new Date(now.getTime() - LATE_MS);
+    if (!since || since.at > ago || (await db.tallyNightlyRun.findFirst({ where: { ...of, alertedAt: { gt: ago } }, select: { id: true } }))) return;
+    await db.tallyNightlyRun.update({ where: { id: run.id }, data: { alertedAt: now } });
+    await this.alerts.late(db, run, UNFINISHED, now);
+  }
+
+  // ---------------------------------------------------------------------------
+  // The lists
+  // ---------------------------------------------------------------------------
+
+  /** Tally's voucher types are in: one list per type, or per type and month when the last list of it held over 10,000 rows. */
+  async askLists(db: Db, conn: TallyConnection, types: Request, now: Date) {
+    const run = await db.tallyNightlyRun.findUnique({ where: { id: types.runId! } });
     if (!run || run.state !== 'WAITING_FOR_TALLY') return;
-    // A request split in two is replaced by its halves
-    const requests = (await this.prisma.tallyReadRequest.findMany({ where: { runId } })).filter((r) => !(r.state === 'FAILED' && r.error === SPLIT_NOTE));
-    if (!requests.length || requests.some((r) => r.state !== 'DONE')) return;
-    const conn = await this.connections.active(run.companyId);
-    if (!conn || conn.mode !== run.mode) {
-      await this.fail(this.prisma, run, 'The connection changed while the check waited for Tally.', requests, now);
-      return;
+    const rows = await db.tallyVoucherType.findMany({ where: { companyId: conn.companyId, runId: types.id }, orderBy: { nameKey: 'asc' }, take: MAX_TYPES, select: { name: true } });
+    if (!rows.length) return this.fail(db, run, 'Tally listed no voucher types.', now);
+    for (const t of rows) {
+      const tile = await this.requests.cursor(db, conn, 'NIGHT_LIST', t.name);
+      if (tile.rows > TILE_ROWS) await this.askMonths(db, conn, run, t.name, now);
+      else await this.askTile(db, conn, run, t.name, null, now);
     }
-    // The owners' side first, outside the lock: reading the views takes time and changes nothing here
-    const owner = await this.readOwners(conn.companyId);
-    const res = await withCompanyLock(this.prisma, conn.companyId, (db) => this.compare(db, run, conn, requests, owner, now), { wait: true, timeoutMs: 600_000 });
-    if (!res.ran) throw new Error('company lock not taken');
   }
 
-  private async readOwners(companyId: string): Promise<OwnerSide> {
+  /** A type too large to list at once: each month from the sync start to the month after this one. */
+  async askMonths(db: Db, conn: TallyConnection, run: Pick<TallyNightlyRun, 'id' | 'inBudget'>, voucherType: string, now: Date) {
+    for (const month of monthsBetween(businessDateOf(conn.syncStart), addMonths(businessToday(undefined, now), 1))) await this.askTile(db, conn, run, voucherType, month, now);
+  }
+
+  /** In budget by the run's own word, never by the read that led to it: one list let through in office hours lets no other through. */
+  private async askTile(db: Db, conn: TallyConnection, run: Pick<TallyNightlyRun, 'id' | 'inBudget'>, voucherType: string, month: string | null, now: Date) {
+    const tile = await this.requests.cursor(db, conn, 'NIGHT_LIST', month ? `${voucherType}|${month}` : voucherType);
+    await db.tallyPullCursor.updateMany({ where: { id: tile.id }, data: { state: 'WAITING', runId: run.id, lastAt: now } });
+    await this.requests.ask(db, conn, { kind: 'EXPORT_LIST_BY_TYPE', params: { voucherType, ...(month ? { month } : {}) }, reason: 'NIGHTLY', priority: 'HEAVY', inBudget: run.inBudget, runId: run.id, cursorId: tile.id });
+  }
+
+  /** A list is in the stage. When it was the run's last, the rows are compared. */
+  async listStaged(db: Db, request: Pick<TallyReadRequest, 'id' | 'runId' | 'cursorId' | 'ms'>, rows: number, skipped: number, now = new Date()) {
+    if (request.cursorId) await db.tallyPullCursor.updateMany({ where: { id: request.cursorId, runId: request.runId }, data: { state: 'IDLE', rows, skipped, lastMs: request.ms ?? null } });
+    // The pace of the next one in office hours, and since when the run has had all its lists
+    await db.tallyPullCursor.updateMany({ where: { runId: request.runId, stream: 'NIGHT_LIST', tile: '' }, data: { lastAt: now, ...(request.ms != null ? { lastMs: request.ms } : {}) } });
+    const left = await db.tallyReadRequest.findFirst({ where: { runId: request.runId, id: { not: request.id }, OR: [{ state: { in: ['PENDING', 'LEASED'] } }, { state: 'DONE', stagedAt: null }] }, select: { id: true } });
+    if (!left) await db.tallyPullCursor.updateMany({ where: { runId: request.runId, stream: 'NIGHT_LIST', tile: '', state: 'WAITING' }, data: { state: 'STAGED', page: BigInt(0), upper: null } });
+  }
+
+  // ---------------------------------------------------------------------------
+  // What Tally no longer holds (P4 6.1): an anti-join on the stage
+  // ---------------------------------------------------------------------------
+
+  /**
+   * One page of links against the run's lists. A link is missing when a whole run does not list its voucher, and only for dates
+   * the lists cover: a list covering fewer dates proves nothing for the others. A voucher read or sent after the run began may
+   * be newer than its list, so it is left alone. `upper` null: this epoch's links; else the older epoch whose links are looked
+   * at, after a restore, by reference (or all of master id, type, number and date), which gives the console's "sent and not in
+   * Tally now". Every run does that until one has done it whole (priorToCheck). What was sent after the backup was made, its
+   * change number above the counter Tally went back to, is gone by that alone, whatever dates the lists hold: a backup has
+   * nothing dated after it. False: it waits for the changes heard of to be read.
+   */
+  async missingStep(db: Db, cur: TallyPullCursor, conn: TallyConnection, now: Date): Promise<boolean> {
+    const run = await this.runOf(db, cur);
+    if (!run) return this.go(db, cur, 'CLEAN');
+    const coverage = await this.coverage(db, run);
+    // A list that could not be read whole, or a type not listed at all: nothing is called missing
+    if (!coverage) return this.go(db, cur, 'TOTALS', conn, now);
+    // Lists made hours apart can both miss a voucher moved to another type between them: what changed since is read first, and a
+    // voucher read after the run began is left alone
+    if (!(await this.inStep(db, conn))) return false;
+    const { companyId, mode } = conn;
+    const prior = cur.upper != null;
+    const epoch = prior ? Number(cur.upper) : conn.epoch;
+    const rows = prior
+      ? await db.$queryRaw<MissingRow[]>`/* missing-prior */
+          WITH page AS (
+            SELECT l.id, l."masterId", l."alterId", l.date, l."voucherType", l.number, l."remoteId", l.deleted, l."lastReadAt" FROM tally_voucher_links l
+             WHERE (l."companyId", l.mode, l.epoch, l."masterId") > (${companyId}, ${mode}::"TallyMode", ${epoch}::int, ${cur.page}::bigint)
+               AND (l."companyId", l.mode, l.epoch) <= (${companyId}, ${mode}::"TallyMode", ${epoch}::int)
+             ORDER BY l."companyId", l.mode, l.epoch, l."masterId" LIMIT ${LINKS_PAGE}::int),
+          last AS (SELECT MAX("masterId") AS last, COUNT(*)::int AS n FROM page)
+          SELECT p.id, p."masterId", p."alterId", p.date, p."voucherType", p.deleted, p."lastReadAt", last.last, last.n FROM last LEFT JOIN page p
+              ON NOT p.deleted AND NOT EXISTS (
+                   SELECT 1 FROM tally_listing_rows r WHERE r."runId" = ${run.id} AND p."remoteId" IS NOT NULL AND r."remoteId" = p."remoteId")
+             AND NOT EXISTS (
+                   SELECT 1 FROM tally_listing_rows r WHERE r."runId" = ${run.id} AND p."remoteId" IS NULL AND r."masterId" = p."masterId"
+                      AND lower(r."voucherType") = lower(p."voucherType") AND r.number IS NOT DISTINCT FROM p.number AND r.date = p.date)`
+      : await db.$queryRaw<MissingRow[]>`/* missing-page */
+          WITH page AS (
+            SELECT l.id, l."masterId", l."alterId", l.date, l."voucherType", l.deleted, l."lastReadAt" FROM tally_voucher_links l
+             WHERE (l."companyId", l.mode, l.epoch, l."masterId") > (${companyId}, ${mode}::"TallyMode", ${epoch}::int, ${cur.page}::bigint)
+               AND (l."companyId", l.mode, l.epoch) <= (${companyId}, ${mode}::"TallyMode", ${epoch}::int)
+             ORDER BY l."companyId", l.mode, l.epoch, l."masterId" LIMIT ${LINKS_PAGE}::int),
+          last AS (SELECT MAX("masterId") AS last, COUNT(*)::int AS n FROM page)
+          SELECT p.id, p."masterId", p."alterId", p.date, p."voucherType", p.deleted, p."lastReadAt", last.last, last.n FROM last LEFT JOIN page p
+              ON NOT p.deleted AND NOT EXISTS (SELECT 1 FROM tally_listing_rows r WHERE r."runId" = ${run.id} AND r."masterId" = p."masterId")`;
+    const n = rows[0]?.n ?? 0;
+    const last = rows[0]?.last ?? null;
+    const syncDay = businessDateOf(conn.syncStart);
+    const floor = prior && conn.epochFloor != null ? BigInt(conn.epochFloor) : null;
+    const before = ((run.compared as { outside?: Outside } | null)?.outside ?? { notShown: 0, unsure: 0 }) as Outside;
+    const outside = { ...before };
+    let found = 0;
+    for (const r of rows) {
+      if (!r.id || r.deleted || r.lastReadAt! >= run.at) continue;
+      const date = fromDbDate(r.date!);
+      if (date < syncDay) continue;
+      const lost = floor != null && BigInt(r.alterId!) > floor;
+      if (!lost && !this.covers(coverage, r.voucherType!, date)) {
+        // Dates the period open in Tally does not show: nothing is concluded, and it is said
+        if (date < coverage.from || date > coverage.to) {
+          if (!prior) outside.notShown += 1;
+          else if (floor == null || BigInt(r.alterId!) > floor - FLOOR_MARGIN) outside.unsure += 1;
+        }
+        continue;
+      }
+      const link = await db.tallyVoucherLink.findUnique({ where: { id: r.id } });
+      if (link && !link.deleted) found += await this.reconcile.missing(db, conn, link, prior ? 'RESTORE' : 'NIGHTLY', now);
+    }
+    if (found) await db.tallyNightlyRun.updateMany({ where: { id: run.id }, data: { newDifferences: { increment: found } } });
+    if (outside.notShown !== before.notShown || outside.unsure !== before.unsure) await db.tallyNightlyRun.updateMany({ where: { id: run.id }, data: { compared: { ...(run.compared as object), outside } } });
+    if (n >= LINKS_PAGE && last != null) {
+      await db.tallyPullCursor.updateMany({ where: { id: cur.id }, data: { page: BigInt(last) } });
+      return true;
+    }
+    const nextEpoch = prior ? epoch + 1 : 0;
+    if (conn.priorToCheck && nextEpoch < conn.epoch) {
+      await db.tallyPullCursor.updateMany({ where: { id: cur.id }, data: { page: BigInt(0), upper: BigInt(nextEpoch) } });
+      return true;
+    }
+    // Every list was whole, and every voucher known of was looked for: what was deleted in Tally before the run began is found. With
+    // vouchers dated outside what Tally listed, only that span is
+    const listed = coverage.from <= coverage.to;
+    await db.tallyConnection.updateMany({
+      where: { id: conn.id },
+      data: {
+        ...(outside.notShown ? (listed ? { deletionsFrom: toDbDate(coverage.from), deletionsUpTo: toDbDate(coverage.to) } : {}) : listed ? { deletionsTo: toDbDate(businessDateOf(run.at)), deletionsFrom: null, deletionsUpTo: null } : {}),
+        ...(conn.priorToCheck && !outside.unsure ? { priorToCheck: false } : {}),
+      },
+    });
+    return this.go(db, cur, 'TOTALS', conn, now);
+  }
+
+  private async go(db: Db, cur: TallyPullCursor, state: 'TOTALS' | 'CLEAN', conn?: TallyConnection, now?: Date): Promise<true> {
+    await this.next(db, cur, state, conn, now);
+    return true;
+  }
+
+  private async runOf(db: Db, cur: TallyPullCursor): Promise<TallyNightlyRun | null> {
+    const run = cur.runId ? await db.tallyNightlyRun.findUnique({ where: { id: cur.runId } }) : null;
+    return run?.state === 'WAITING_FOR_TALLY' ? run : null;
+  }
+
+  /**
+   * The dates a run's lists cover, from the first to the last one Tally listed (the period open in Tally is the company's, so it
+   * is the same for every type), and by type the months asked. Null when anything asked did not come, or could not be read whole.
+   */
+  private async coverage(db: Db, run: TallyNightlyRun): Promise<{ from: string; to: string; types: Coverage } | null> {
+    const asked = await db.tallyReadRequest.findMany({ where: { runId: run.id, kind: 'EXPORT_LIST_BY_TYPE' }, orderBy: { id: 'asc' }, take: MAX_REQUESTS, select: { state: true, error: true, params: true } });
+    if (!asked.length || asked.length === MAX_REQUESTS) return null;
+    const types: Coverage = new Map();
+    for (const a of asked) {
+      if (a.state === 'FAILED' && a.error === SPLIT_BY_MONTH) continue;
+      if (a.state !== 'DONE') return null;
+      const p = a.params as { voucherType: string; month?: string };
+      const key = p.voucherType.toLowerCase();
+      if (!p.month) types.set(key, null);
+      else if (types.get(key) !== null) types.set(key, (types.get(key) ?? new Set<string>()).add(p.month));
+    }
+    const unread = await db.tallyPullCursor.findFirst({ where: { runId: run.id, skipped: { gt: 0 } }, select: { id: true } });
+    if (unread) return null;
+    // Nothing at all was listed: no date is shown
+    const span = (await this.listedDates(db, run.id)) ?? { from: LAST_DAY, to: FIRST_DAY };
+    return { ...span, types };
+  }
+
+  /** The first and last date a run's lists hold: two entries of (runId, date). */
+  private async listedDates(db: Db | PrismaService, runId: string): Promise<{ from: string; to: string } | null> {
+    const [first] = await db.tallyListingRow.findMany({ where: { runId }, orderBy: [{ runId: 'asc' }, { date: 'asc' }], take: 1, select: { date: true } });
+    const [last] = await db.tallyListingRow.findMany({ where: { runId }, orderBy: [{ runId: 'desc' }, { date: 'desc' }], take: 1, select: { date: true } });
+    return first && last ? { from: fromDbDate(first.date), to: fromDbDate(last.date) } : null;
+  }
+
+  private covers(c: { from: string; to: string; types: Coverage }, voucherType: string, date: string): boolean {
+    if (date < c.from || date > c.to) return false;
+    const months = c.types.get(voucherType.toLowerCase());
+    // A type Tally no longer lists: its vouchers went with it, or it was renamed; nothing is concluded
+    if (months === undefined) return false;
+    return months === null || months.has(date.slice(0, 7));
+  }
+
+  /** The run's next phase. Entering TOTALS, post-dated vouchers whose date has come are read whole: they count from now on. */
+  private async next(db: Db, cur: TallyPullCursor, state: 'TOTALS' | 'REPORT' | 'CLEAN', conn?: TallyConnection, now?: Date): Promise<void> {
+    if (state === 'TOTALS' && conn && now) {
+      const due = await db.tallyVoucherLink.findMany({
+        where: { companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, mark: 'POST_DATED', deleted: false, date: { lte: toDbDate(businessToday(undefined, now)) } },
+        orderBy: { date: 'asc' },
+        take: LINKS_PAGE,
+        select: { masterId: true, alterId: true },
+      });
+      await this.requests.want(db, conn, due, 'POST_DATED', cur.runId);
+      await this.requests.askBodies(db, conn, now);
+    }
+    await db.tallyPullCursor.updateMany({ where: { id: cur.id }, data: { state, page: BigInt(0), upper: null, claimedUntil: null } });
+  }
+
+  /** The rows are compared: what is missing next, or the totals when the lists cannot prove it. */
+  async compared(db: Db, cur: TallyPullCursor): Promise<void> {
+    await db.tallyPullCursor.updateMany({ where: { id: cur.id }, data: { state: 'MISSING', page: BigInt(0), upper: null } });
+  }
+
+  /**
+   * One dirty day counted again; when none is left, the report. Vouchers of this run still to be read whole come first, so what
+   * was made or changed in Tally is compared before anything is said of it; after two hours the run says what it knows. False:
+   * nothing to do yet.
+   */
+  async totalsStep(db: Db, cur: TallyPullCursor, conn: TallyConnection, now: Date): Promise<boolean> {
+    const run = await this.runOf(db, cur);
+    if (!run) {
+      await this.next(db, cur, 'CLEAN');
+      return true;
+    }
+    if (await this.totals.recountOne(db, conn)) return true;
+    const since = cur.lastAt && cur.lastAt > run.at ? cur.lastAt : run.at;
+    const bodies = now.getTime() - since.getTime() < MAX_WAIT_MS && (await db.tallyWantedBody.findFirst({ where: { companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, runId: run.id }, select: { masterId: true } }));
+    if (bodies) return false;
+    await this.next(db, cur, 'REPORT');
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // The report: what differs, and why
+  // ---------------------------------------------------------------------------
+
+  /** One pod at a time takes a report; the claim runs out if it stops. */
+  async claimReport(db: Db, cur: TallyPullCursor, now: Date): Promise<boolean> {
+    const res = await db.tallyPullCursor.updateMany({ where: { id: cur.id, state: 'REPORT', OR: [{ claimedUntil: null }, { claimedUntil: { lt: now } }] }, data: { claimedUntil: new Date(now.getTime() + REPORT_CLAIM_MS) } });
+    return res.count === 1;
+  }
+
+  /**
+   * Balances, quantities, counts and their likely causes, read in pages with no lock and no transaction held; then saved in one
+   * short transaction, if the run still waits. Memory holds the differences (at most MAX_ROWS of each), never the history.
+   */
+  async report(cur: TallyPullCursor, conn: TallyConnection, now = new Date()): Promise<void> {
+    const run = cur.runId ? await this.prisma.tallyNightlyRun.findUnique({ where: { id: cur.runId } }) : null;
+    if (!run || run.state !== 'WAITING_FOR_TALLY') return;
+    const { companyId, mode } = conn;
+    const syncDay = businessDateOf(conn.syncStart);
     const skipped: string[] = [];
     const part = async <T>(name: string, fn: () => Promise<T>, fallback: T): Promise<T> => {
       try {
@@ -205,324 +499,228 @@ export class NightlyService {
         return fallback;
       }
     };
-    const customers = await part('customers', () => this.owners.allMasters('LEDGER_CUSTOMER', companyId) as Promise<CustomerRow[]>, []);
-    const customerBalances = await part('customer balances', () => this.owners.customerBalances(companyId), []);
-    const suppliers = await part('suppliers', () => this.owners.allMasters('LEDGER_SUPPLIER', companyId) as Promise<SupplierRow[]>, []);
-    const supplierBalances = await part('supplier balances', () => this.owners.supplierBalances(companyId), []);
-    const items = await part('items', () => this.owners.allItems(companyId), []);
-    const quantities = await part('item quantities', () => this.owners.itemQuantities(companyId), []);
     const base = await part('godowns and settings', () => this.owners.loadBase(companyId), null);
-    return {
-      customers, suppliers, quantities,
-      customerBalances: new Map(customerBalances.map((b) => [b.customer_id, b])),
-      supplierBalances: new Map(supplierBalances.map((b) => [b.supplier_id, b])),
-      items: new Map(items.map((i) => [i.item_id, i])),
-      godowns: base?.godowns ?? new Map(),
-      settings: base?.settings ?? null,
-      skipped,
-    };
-  }
-
-  private async fail(db: Db | PrismaService, run: TallyNightlyRun, reason: string, requests: TallyReadRequest[], now: Date) {
-    await db.tallyNightlyRun.update({ where: { id: run.id }, data: { state: 'FAILED', failedReason: reason, finishedAt: now } });
-    await db.tallyUpload.updateMany({ where: { requestId: { in: requests.map((r) => r.id) } }, data: { body: null, parsedAt: now, error: reason.slice(0, 200) } });
-    await this.audit.log(db as Db, run.companyId, { id: run.by }, TALLY_AUDIT.NIGHTLY, `Nightly check failed: ${reason}`, { runId: run.id });
-  }
-
-  /** Every body of a request, one part at a time. */
-  private async *bodies(db: Db, requestId: string): AsyncGenerator<string> {
-    const parts = await db.tallyUpload.findMany({ where: { requestId }, orderBy: { part: 'asc' }, select: { id: true } });
-    for (const p of parts) yield (await db.tallyUpload.findUnique({ where: { id: p.id }, select: { body: true } }))?.body ?? '';
-  }
-
-  private async compare(db: Db, staleRun: TallyNightlyRun, conn: TallyConnection, requests: TallyReadRequest[], owner: OwnerSide, now: Date) {
-    const run = await db.tallyNightlyRun.findUnique({ where: { id: staleRun.id } });
-    if (!run || run.state !== 'WAITING_FOR_TALLY') return;
-    const { companyId, mode } = conn;
-    const syncDay = istDate(conn.syncStart);
-
-    // 1. What Tally sent: the window's vouchers
-    const dayReqs = requests.filter((r) => r.kind === 'EXPORT_DAY');
-    const days = new Set(dayReqs.flatMap((r) => exportDates(r.params)));
-    const byMaster = new Map<string, ExportedVoucher>();
-    const loose: ExportedVoucher[] = [];
-    let unreadable = 0;
-    const wrongCompany = (c: string | null) => !!c && c !== conn.tallyCompanyName;
-    for (const r of dayReqs) {
-      for await (const body of this.bodies(db, r.id)) {
-        const part = readVouchers(body);
-        if (wrongCompany(part.company)) return this.fail(db, run, `An export came from ${part.company}, not ${conn.tallyCompanyName}.`, requests, now);
-        unreadable += part.skipped;
-        for (const v of part.vouchers) {
-          if (v.masterId != null) byMaster.set(String(v.masterId), v);
-          else loose.push(v);
-        }
-      }
-    }
-    const tallyVouchers = [...byMaster.values(), ...loose];
-    // No regular read yet: the highest alteration id in the window's exports starts it (business logic 10)
-    const highest = tallyVouchers.reduce((m, v) => Math.max(m, v.alterId ?? 0), 0);
-    if (highest > 0) await db.tallyConnection.updateMany({ where: { id: conn.id, readWatermark: BigInt(0) }, data: { readWatermark: BigInt(highest) } });
-    const before = await db.tallyDifference.count({ where: { companyId, mode } });
-
-    // 2. Every voucher of the window: ours checked again, entries only in Tally the regular read missed (demo runNightly)
-    const ix = await this.reconcile.index(db, conn, tallyVouchers);
-    for (const v of tallyVouchers) await this.reconcile.consider(db, conn, ix, v, 'NIGHTLY', now);
-
-    // 3. The latest job per document: without RESOLVED (what went to Tally), and with it (what the app holds). Light columns
-    // only, PAGE_ROWS a statement by seq, so no statement grows with the history
-    const latestSent = new Map<string, LightJob>();
-    const latestApp = new Map<string, LightJob>();
-    let afterSeq: bigint | null = null;
-    for (;;) {
-      const page: LightJob[] = await db.tallyJob.findMany({
-        where: { companyId, mode, lane: 'VOUCHER', state: { not: 'SUPERSEDED' }, ...(afterSeq != null ? { seq: { gt: afterSeq } } : {}) },
-        select: LIGHT,
-        orderBy: { seq: 'asc' },
-        take: PAGE_ROWS,
-      });
-      for (const j of page) {
-        latestApp.set(j.ref, j);
-        if (j.state !== 'RESOLVED') latestSent.set(j.ref, j);
-      }
-      if (page.length < PAGE_ROWS) break;
-      afterSeq = page[page.length - 1].seq;
-    }
-    const resolvedIds = [...latestApp.values()].filter((j) => j.state === 'RESOLVED').map((j) => j.id);
-    const notes = new Map<string, string>();
-    for (const part of chunks(resolvedIds)) {
-      for (const a of await db.tallyAttempt.findMany({ where: { jobId: { in: part }, outcome: 'PERSON' }, orderBy: { at: 'asc' }, select: { jobId: true, text: true } })) {
-        if (a.text.startsWith(RESOLVED_NOTE)) notes.set(a.jobId, a.text.slice(RESOLVED_NOTE.length));
-      }
-    }
-
-    // 4. Missing from Tally, and still matching (VERIFIED)
-    const present = new Set(byMaster.keys());
-    const sent = [...latestSent.values()].filter((j) => j.action !== 'CANCEL' && j.tallyMasterId != null && ['SYNCED', 'VERIFIED', 'DRIFT'].includes(j.state));
-    let verified = 0;
-    // Most jobs are judged on their light columns; the whole row (payload included) is read only for the few that need it:
-    // missing from Tally, or outside the window
-    const needsRow = (j: LightJob) => {
-      const d = day(j.docDate);
-      const inWindow = days.has(d) && d >= syncDay;
-      if (inWindow && !present.has(String(j.tallyMasterId))) return j.state !== 'DRIFT' && !unreadable;
-      return j.state === 'SYNCED' && !inWindow;
-    };
-    for (const part of chunks(sent)) {
-      const wanted = part.filter(needsRow).map((j) => j.id);
-      const full = new Map(wanted.length ? (await db.tallyJob.findMany({ where: { id: { in: wanted } } })).map((j) => [j.id, j]) : []);
-      for (const lj of part) {
-        const mid = String(lj.tallyMasterId);
-        const d = day(lj.docDate);
-        const inWindow = days.has(d) && d >= syncDay;
-        if (inWindow && !present.has(mid)) {
-          // An entry that could not be read might be this one: nothing is called missing on a partial read
-          if (lj.state === 'DRIFT' || unreadable) continue;
-          const j = full.get(lj.id);
-          if (!j) continue;
-          const link = await this.missingLink(db, conn, j, now);
-          if (!link) continue;
-          await db.tallyJob.update({ where: { id: j.id }, data: { state: 'DRIFT' } });
-          await this.reconcile.raise(db, conn, link, 'DELETED', j, 'NIGHTLY', link.parsed as unknown as ParsedVoucher, now);
-          continue;
-        }
-        if (lj.state !== 'SYNCED') continue;
-        if (!inWindow) {
-          // Outside the window: judged by what Tally last showed, when it still shows it
-          const j = full.get(lj.id);
-          if (!j) continue;
-          const link = await db.tallyVoucherLink.findUnique({ where: { companyId_mode_masterId: { companyId, mode, masterId: j.tallyMasterId! } } });
-          const expected = parsedOf(j);
-          if (!link || link.deleted || !expected || !sameVoucher(expected, link.parsed as unknown as ParsedVoucher)) continue;
-        }
-        await db.tallyJob.update({ where: { id: lj.id }, data: { state: 'VERIFIED', verifiedAt: now } });
-        verified++;
-      }
-    }
-
-    // Any other voucher this service knew in the window and Tally no longer holds (a removed direct entry) is marked gone
-    const windowDates = [...days].filter((d) => d >= syncDay).map((d) => toDbDate(d));
-    if (windowDates.length && !unreadable) {
-      await db.tallyVoucherLink.updateMany({
-        where: { companyId, mode, deleted: false, date: { in: windowDates }, masterId: { notIn: [...present].map((m) => BigInt(m)) } },
-        data: { deleted: true, lastReadAt: now },
-      });
-    }
-
-    // 5. The app's vouchers (a document a person closed with a note still counts: the app holds it) and their effects
-    const names = await this.names(db, conn, owner);
+    const names = await this.names(conn, base?.settings ?? null);
     const ledgerName = (n: string) => names.ledger(n) ?? n;
     const itemName = (n: string) => names.item(n) ?? n;
-    const ea = new Effects(ledgerName, itemName);
-    const appInWindow: ParsedVoucher[] = [];
-    const appJobs = [...latestApp.values()].filter((j) => j.action !== 'CANCEL' && day(j.docDate) >= syncDay && (j.state !== 'RESOLVED' || notes.has(j.id)));
-    // Only what the effects need, CHUNK jobs a statement: the payload is the app's voucher here, so it is read, nothing else
-    for (const part of chunks(appJobs)) {
-      for (const j of await db.tallyJob.findMany({ where: { id: { in: part.map((x) => x.id) } }, select: { origin: true, compareTo: true, payloadXml: true, docDate: true } })) {
-        const p = j.origin === 'BROUGHT_IN' ? parsedOf(j) : parsedOf({ compareTo: null, payloadXml: j.payloadXml });
-        if (!p) continue;
-        ea.add(p);
-        if (days.has(day(j.docDate))) appInWindow.push(p);
+
+    // 1. Count and total per voucher type and date, inside the window, from the sync start, and only for dates Tally listed
+    const today = businessToday(undefined, now);
+    const listed = await this.listedDates(this.prisma, run.id);
+    const start = [fromDbDate(run.windowFrom), syncDay, listed?.from ?? today].sort().pop()!;
+    const end = [today, listed?.to ?? today].sort()[0];
+    const typeDiffs = start <= end ? await this.totals.typeDifferences(this.prisma, conn, start, end, MAX_ROWS) : [];
+
+    // 2. Ledgers and items whose two sides differ since the sync start, under the names the renames lead to
+    const ledgers = await this.sides('LEDGER', conn, syncDay, ledgerName);
+    const items = await this.sides('ITEM', conn, syncDay, itemName);
+
+    // 3. The parties among them: what Tally holds is the app now, less what the documents moved, plus what Tally accepted. Only
+    // what differs between the two sides of the same documents shows: an opening balance, stock in transit or stock assigned
+    // before its invoice moves neither side, so it is never a difference
+    const parties: Omit<NightlyPartyRow, 'cause'>[] = [];
+    let customers = 0;
+    let suppliers = 0;
+    const wantedC = new Map<string, { name: string; ledger: string }>();
+    customers = await part('customers', () => this.eachMaster('LEDGER_CUSTOMER', companyId, (c: CustomerRow) => {
+      const ledger = c.sister_company ? null : names.customer(c); // one ledger for both sides in Tally: not comparable to either
+      if (ledger && ledgers.has(ledger) && wantedC.size < MAX_ROWS) wantedC.set(c.customer_id, { name: c.name, ledger });
+    }), 0);
+    const wantedS = new Map<string, { name: string; ledger: string }>();
+    suppliers = await part('suppliers', () => this.eachMaster('LEDGER_SUPPLIER', companyId, (s: SupplierRow) => {
+      const ledger = s.sister_company ? null : names.supplier(s);
+      if (ledger && ledgers.has(ledger) && wantedS.size < MAX_ROWS) wantedS.set(s.supplier_id, { name: s.name, ledger });
+    }), 0);
+    const owed = wantedC.size ? await part('customer balances', () => this.owners.customerBalancesOf(companyId, wantedC), new Map<string, number>()) : new Map<string, number>();
+    const due = wantedS.size ? await part('supplier balances', () => this.owners.supplierBalancesOf(companyId, wantedS), new Map<string, number>()) : new Map<string, number>();
+    for (const [id, c] of wantedC) {
+      const app = round2(owed.get(id) ?? 0);
+      parties.push({ kind: 'CUSTOMER', name: c.name, ledger: c.ledger, app, tally: round2(app + ledgers.get(c.ledger)!) });
+    }
+    for (const [id, s] of wantedS) {
+      const app = round2(due.get(id) ?? 0);
+      parties.push({ kind: 'SUPPLIER', name: s.name, ledger: s.ledger, app, tally: round2(app - ledgers.get(s.ledger)!) });
+    }
+
+    // 4. Quantities per Tally stock item, the same way: World Market stock as its WM- item
+    const itemRows = await part('items', () => this.itemRows(companyId, items, names, base?.godowns ?? new Map(), part), [] as Omit<NightlyItemRow, 'cause'>[]);
+
+    // 5. The likely causes of what differs, and the documents a person closed with a note
+    const keys = [...typeDiffs.map((t) => causeKey.type(t.key, t.day)), ...parties.map((p) => causeKey.ledger(p.ledger)), ...itemRows.map((i) => causeKey.item(i.stockItem))];
+    const causes = new CauseTally(keys, ledgerName, itemName);
+    const unsent = await this.gatherCauses(conn, causes, keys.length > 0);
+
+    const vouchers: NightlyVoucherRow[] = typeDiffs.map((t) => ({ voucherType: t.key, date: t.day, appCount: t.appCount, appTotal: t.appAmount, tallyCount: t.tallyCount, tallyTotal: t.tallyAmount, cause: causes.text(causeKey.type(t.key, t.day)) }));
+    const partyRows: NightlyPartyRow[] = parties.map((p) => ({ ...p, cause: causes.text(causeKey.ledger(p.ledger)) }));
+    const items2: NightlyItemRow[] = itemRows.map((i) => ({ ...i, cause: causes.text(causeKey.item(i.stockItem)) }));
+    items2.sort((x, y) => x.stockItem.localeCompare(y.stockItem));
+
+    const res = await withCompanyLock(this.prisma, companyId, async (db) => {
+      const open = await db.tallyDifference.findFirst({ where: { companyId, mode, state: { in: OPEN_DIFFERENCE_STATES } }, select: { id: true } });
+      const still = await db.tallyWantedBody.findFirst({ where: { companyId, mode, epoch: conn.epoch }, select: { masterId: true } });
+      const rows = [...vouchers, ...partyRows, ...items2];
+      // Vouchers listed and not read whole yet may still differ: not clean until they are
+      const clean = !skipped.length && !still && isClean(rows, open ? 1 : 0);
+      const tiles = await db.tallyPullCursor.aggregate({ where: { runId: run.id, tile: { not: '' } }, _sum: { rows: true, skipped: true } });
+      const fresh = await db.tallyNightlyRun.findUnique({ where: { id: run.id } });
+      const compared = {
+        ...(run.compared as object), voucherBuckets: typeDiffs.length, customers, suppliers, items: itemRows.length, tallyVouchers: tiles._sum?.rows ?? 0, unreadable: tiles._sum?.skipped ?? 0, notRead: skipped,
+        bodiesWaiting: !!still,
+      };
+      const saved = await db.tallyNightlyRun.updateMany({
+        where: { id: run.id, state: 'WAITING_FOR_TALLY' },
+        data: {
+          state: 'DONE', compared, vouchers: vouchers as unknown as Prisma.InputJsonValue, parties: partyRows.slice(0, MAX_ROWS) as unknown as Prisma.InputJsonValue,
+          items: items2.slice(0, MAX_ROWS) as unknown as Prisma.InputJsonValue, unsent: unsent as unknown as Prisma.InputJsonValue, clean, finishedAt: now,
+        },
+      });
+      if (!saved.count) return;
+      await db.tallyPullCursor.updateMany({ where: { id: cur.id }, data: { state: 'CLEAN', page: BigInt(0), upper: null, claimedUntil: null } });
+      await this.prune(db, companyId);
+      const n = rows.length;
+      const notRead = skipped.length ? ` Not read: ${skipped.join(', ')}.` : '';
+      await this.audit.log(db, companyId, { id: run.by }, TALLY_AUDIT.NIGHTLY, `Nightly check: ${clean ? 'clean' : `${n} difference${n === 1 ? '' : 's'}`}, ${fresh?.verified ?? 0} verified, ${unsent.length} not sent.${notRead}`, { runId: run.id });
+    }, { wait: true, timeoutMs: 60_000 });
+    if (!res.ran) throw new Error('company lock not taken');
+  }
+
+  /** Tally's side less the app's, per name after the renames; names where the two agree are left out. */
+  private async sides(dimension: 'LEDGER' | 'ITEM', conn: TallyConnection, from: string, follow: (n: string) => string): Promise<Map<string, number>> {
+    const round = dimension === 'ITEM' ? round3 : round2;
+    const out = new Map<string, number>();
+    for await (const page of this.totals.keyDifferences(this.prisma, conn, dimension, from)) {
+      for (const k of page) {
+        const name = follow(k.key);
+        out.set(name, round((out.get(name) ?? 0) + k.tally - k.app));
       }
     }
-    // What Tally accepted since the sync start: every voucher it holds that this service has seen. Keyset by Tally's master
-    // id on the unique [companyId, mode, masterId] index, the date and flags filtered on the way
-    const eb = new Effects(ledgerName, itemName);
-    let afterMaster: bigint | null = null;
+    for (const [k, v] of out) if (!v) out.delete(k);
+    return out;
+  }
+
+  /** Every master of a kind, PAGE a statement on the owner's (company, id) index; the caller keeps only the few it wants. */
+  private async eachMaster(kind: 'LEDGER_CUSTOMER' | 'LEDGER_SUPPLIER' | 'STOCK_ITEM', companyId: string, take: (row: any) => void): Promise<number> {
+    const idCol = kind === 'LEDGER_CUSTOMER' ? 'customer_id' : kind === 'LEDGER_SUPPLIER' ? 'supplier_id' : 'item_id';
+    let after = '';
+    let n = 0;
     for (;;) {
-      const links: { masterId: bigint; parsed: Prisma.JsonValue }[] = await db.tallyVoucherLink.findMany({
-        where: { companyId, mode, deleted: false, cancelled: false, date: { gte: toDbDate(syncDay) }, ...(afterMaster != null ? { masterId: { gt: afterMaster } } : {}) },
-        orderBy: { masterId: 'asc' },
-        take: PAGE_ROWS,
-        select: { masterId: true, parsed: true },
-      });
-      for (const l of links) eb.add(l.parsed as unknown as ParsedVoucher);
-      if (links.length < PAGE_ROWS) break;
-      afterMaster = links[links.length - 1].masterId;
+      const rows = await this.owners.mastersPage(kind, companyId, after);
+      rows.forEach(take);
+      n += rows.length;
+      if (rows.length < PAGE) return n;
+      after = rows[rows.length - 1][idCol];
     }
+  }
 
-    // 6. The likely causes
-    const causes = await this.causeBook(db, conn, latestApp, notes, ledgerName, itemName);
-
-    // 7. Count and total per voucher type and date, inside the window and from the sync start
-    const inWindow = (date: string) => days.has(date) && date >= syncDay;
-    const a = buckets(appInWindow.filter((p) => inWindow(p.date)), voucherTotal);
-    const b = buckets(tallyVouchers.filter((v) => !v.cancelled && inWindow(v.parsed.date)).map((v) => v.parsed), voucherTotal);
-    const vouchers: NightlyVoucherRow[] = [];
-    for (const k of new Set([...a.keys(), ...b.keys()])) {
-      const x = a.get(k);
-      const y = b.get(k);
-      if (x?.count === y?.count && round2(x?.total ?? 0) === round2(y?.total ?? 0)) continue;
-      const type = (x ?? y)!.type;
-      const date = (x ?? y)!.date;
-      vouchers.push({ voucherType: type, date, appCount: x?.count ?? 0, appTotal: x?.total ?? 0, tallyCount: y?.count ?? 0, tallyTotal: y?.total ?? 0, cause: causeFor(causes, { type, date }) });
-    }
-    vouchers.sort((p, q) => p.date.localeCompare(q.date) || p.voucherType.localeCompare(q.voucherType));
-
-    // 8. Balances: what Tally holds is the app now, less what the documents moved since the sync start, plus what Tally
-    // accepted since then (demo runNightly). Only what differs between the two sides of the same documents shows: an opening
-    // balance, stock in transit or stock assigned before its invoice moves neither side, so it is never a difference.
-    const parties: NightlyPartyRow[] = [];
-    for (const c of owner.customers) {
-      if (c.sister_company) continue; // one ledger for both sales and purchases in Tally: not comparable to either side
-      const ledger = names.customer(c);
-      if (!ledger) continue;
-      const app = round2(owner.customerBalances.get(c.customer_id)?.current_outstanding ?? 0);
-      const tally = round2(app + eb.ledger(ledger) - ea.ledger(ledger));
-      if (round2(tally - app)) parties.push({ kind: 'CUSTOMER', name: c.name, ledger, app, tally, cause: causeFor(causes, { ledger }) });
-    }
-    for (const s of owner.suppliers) {
-      if (s.sister_company) continue;
-      const ledger = names.supplier(s);
-      if (!ledger) continue;
-      const app = round2(owner.supplierBalances.get(s.supplier_id)?.pending ?? 0);
-      const tally = round2(app + ea.ledger(ledger) - eb.ledger(ledger));
-      if (round2(tally - app)) parties.push({ kind: 'SUPPLIER', name: s.name, ledger, app, tally, cause: causeFor(causes, { ledger }) });
-    }
-
-    // 9. Quantities per Tally stock item, the same way: World Market stock as its WM- item
-    const appQty = new Map<string, { name: string; unit: string; qty: number }>();
-    for (const q of owner.quantities) {
-      const it = owner.items.get(q.item_id);
-      if (!it) continue;
-      const name = names.itemAt(it, owner.godowns.get(q.godown_id));
-      if (!name) continue;
-      const row = appQty.get(name) ?? { name: it.name, unit: it.primary_uom, qty: 0 };
-      appQty.set(name, { ...row, qty: round3(row.qty + Number(q.qty_physical ?? 0)) });
-    }
-    const items: NightlyItemRow[] = [];
-    for (const name of new Set([...appQty.keys(), ...ea.stock.keys(), ...eb.stock.keys()])) {
-      const row = appQty.get(name) ?? { name, unit: '', qty: 0 };
-      const tally = round3(row.qty + eb.item(name) - ea.item(name));
-      if (!round3(tally - row.qty)) continue;
-      items.push({ name: row.name, stockItem: name, app: row.qty, tally, unit: row.unit, cause: causeFor(causes, { item: name }) });
-    }
-    items.sort((x, y) => x.stockItem.localeCompare(y.stockItem));
-
-    // 10. Documents a person closed with a note, clean, saved, older runs removed, audited
-    const unsent = [...latestApp.values()].filter((j) => notes.has(j.id)).map((j) => ({ docNo: j.docNo, note: notes.get(j.id)! }));
-    const open = await db.tallyDifference.count({ where: { companyId, mode, state: { in: OPEN_DIFFERENCE_STATES } } });
-    const rows = [...vouchers, ...parties, ...items];
-    const clean = !owner.skipped.length && isClean(rows, open);
-    const newDifferences = (await db.tallyDifference.count({ where: { companyId, mode } })) - before;
-    const compared = {
-      voucherBuckets: new Set([...a.keys(), ...b.keys()]).size,
-      customers: owner.customers.length,
-      suppliers: owner.suppliers.length,
-      items: appQty.size,
-      tallyVouchers: tallyVouchers.length,
-      unreadable,
-      notRead: owner.skipped,
-    };
-    await db.tallyNightlyRun.update({
-      where: { id: run.id },
-      data: {
-        state: 'DONE', compared, vouchers: vouchers.slice(0, MAX_ROWS) as unknown as Prisma.InputJsonValue, parties: parties.slice(0, MAX_ROWS) as unknown as Prisma.InputJsonValue,
-        items: items.slice(0, MAX_ROWS) as unknown as Prisma.InputJsonValue, verified, newDifferences, unsent: unsent.slice(0, MAX_ROWS), clean, finishedAt: now,
-      },
+  private async itemRows(companyId: string, sides: Map<string, number>, names: Names, godowns: Map<string, GodownRow>, part: <T>(name: string, fn: () => Promise<T>, fallback: T) => Promise<T>): Promise<Omit<NightlyItemRow, 'cause'>[]> {
+    if (!sides.size) return [];
+    const known = new Map<string, { name: string; unit: string }>();
+    const wanted = new Map<string, ItemRow>();
+    await this.eachMaster('STOCK_ITEM', companyId, (it: ItemRow) => {
+      const own = [names.mainItem(it), names.wmItem(it)].filter((n): n is string => !!n && sides.has(n));
+      if (!own.length || wanted.size >= MAX_ROWS) return;
+      wanted.set(it.item_id, it);
+      for (const n of own) known.set(n, known.get(n) ?? { name: it.name, unit: it.primary_uom });
     });
-    await db.tallyUpload.updateMany({ where: { requestId: { in: requests.map((r) => r.id) } }, data: { body: null, parsedAt: now } });
-    await this.prune(db, companyId);
-    const n = rows.length;
-    const notRead = owner.skipped.length ? ` Not read: ${owner.skipped.join(', ')}.` : '';
-    await this.audit.log(db, companyId, { id: run.by }, TALLY_AUDIT.NIGHTLY, `Nightly check: ${clean ? 'clean' : `${n} difference${n === 1 ? '' : 's'}`}, ${verified} verified, ${unsent.length} not sent.${notRead}`, { runId: run.id });
+    const qty = new Map<string, number>();
+    const rows = wanted.size ? await part('item quantities', () => this.owners.itemQuantitiesOf(companyId, [...wanted.keys()]), []) : [];
+    for (const q of rows) {
+      const it = wanted.get(q.item_id);
+      const name = it ? names.itemAt(it, godowns.get(q.godown_id)) : null;
+      if (name) qty.set(name, round3((qty.get(name) ?? 0) + Number(q.qty_physical ?? 0)));
+    }
+    const out: Omit<NightlyItemRow, 'cause'>[] = [];
+    for (const [name, diff] of [...sides].slice(0, MAX_ROWS)) {
+      const app = qty.get(name) ?? 0;
+      const k = known.get(name);
+      out.push({ name: k?.name ?? name, stockItem: name, app, tally: round3(app + diff), unit: k?.unit ?? '' });
+    }
+    return out;
   }
 
   /** Names as the builders resolve them: overrides, the owners' Tally names, and renames Tally made. */
-  private async names(db: Db, conn: TallyConnection, owner: OwnerSide): Promise<Names> {
-    const [row, overrides] = await Promise.all([this.mapping.ensure(db, conn.companyId), this.mapping.overrides(db, conn.companyId)]);
-    const settings = owner.settings ?? { officeCashLedger: null, mdCashLedger: null, discountLedger: null, freightLedger: null, companyStateCode: null };
-    return new Names({ companyId: conn.companyId, mapping: this.mapping.toData(row), settings, overrides });
+  private async names(conn: TallyConnection, settings: Awaited<ReturnType<OwnerReaderService['loadBase']>>['settings'] | null): Promise<Names> {
+    const [row, overrides] = await Promise.all([this.mapping.ensure(this.prisma, conn.companyId), this.mapping.overrides(this.prisma, conn.companyId)]);
+    return new Names({ companyId: conn.companyId, mapping: this.mapping.toData(row), settings: settings ?? { officeCashLedger: null, mdCashLedger: null, discountLedger: null, freightLedger: null, companyStateCode: null }, overrides });
   }
 
-  /** The voucher a missing job stood for: its link, kept as deleted, or one made from what was sent. */
-  private async missingLink(db: Db, conn: TallyConnection, j: TallyJob, now: Date) {
-    const where = { companyId_mode_masterId: { companyId: conn.companyId, mode: conn.mode, masterId: j.tallyMasterId! } };
-    const found = await db.tallyVoucherLink.findUnique({ where });
-    if (found) return db.tallyVoucherLink.update({ where: { id: found.id }, data: { deleted: true, lastReadAt: now } });
-    const p = parsedOf(j);
-    if (!p) return null;
-    return db.tallyVoucherLink.create({
-      data: {
-        companyId: conn.companyId, mode: conn.mode, masterId: j.tallyMasterId!, alterId: j.tallyAlterId ?? BigInt(0), guid: j.tallyGuid, remoteId: j.remoteId, ref: j.ref,
-        voucherType: p.voucherType, number: p.number, date: new Date(`${p.date}T00:00:00.000Z`), parsed: p as unknown as Prisma.InputJsonValue, deleted: true, lastReadAt: now,
-      },
-    });
-  }
-
-  /** The queue, the differences and the documents closed with a note, as causeFor reads them. */
-  private async causeBook(db: Db, conn: TallyConnection, latestApp: Map<string, LightJob>, notes: Map<string, string>, ledgerName: (n: string) => string, itemName: (n: string) => string): Promise<CauseBook> {
+  /** The queue, the differences and the documents closed with a note, CAUSE_PAGE a statement, counted as they pass. */
+  private async gatherCauses(conn: TallyConnection, causes: CauseTally, wanted: boolean): Promise<{ docNo: string; note: string }[]> {
     const { companyId, mode } = conn;
-    const pendingJobs = await db.tallyJob.findMany({ where: { companyId, mode, lane: 'VOUCHER', state: { in: PENDING_STATES } }, orderBy: { seq: 'asc' }, take: 5000 });
-    const diffs = await db.tallyDifference.findMany({ where: { companyId, mode, state: { in: [...OPEN_DIFFERENCE_STATES, 'ACCEPTED', 'RESOLVED'] } }, take: 20000 });
-    const resolvedOthers = diffs.filter((d) => d.state === 'RESOLVED' && d.kind !== 'EDITED');
-    const gone = new Set<string>();
-    for (const part of chunks(resolvedOthers.map((d) => d.voucherLinkId))) {
-      for (const l of await db.tallyVoucherLink.findMany({ where: { id: { in: part }, deleted: true }, select: { id: true } })) gone.add(l.id);
+    if (wanted) {
+      for (const state of PENDING_STATES) {
+        let after = BigInt(0);
+        for (;;) {
+          const page = await this.prisma.$queryRaw<Pick<TallyJob, 'seq' | 'docNo' | 'compareTo' | 'payloadXml'>[]>`/* pending-page */
+            SELECT j.seq, j."docNo", j."compareTo", j."payloadXml" FROM tally_jobs j
+             WHERE (j."companyId", j.mode, j.state, j.lane, j.seq) > (${companyId}, ${mode}::"TallyMode", ${state}::"TallyJobState", 'VOUCHER'::"TallyLane", ${after}::bigint)
+               AND (j."companyId", j.mode, j.state, j.lane) <= (${companyId}, ${mode}::"TallyMode", ${state}::"TallyJobState", 'VOUCHER'::"TallyLane")
+             ORDER BY j."companyId", j.mode, j.state, j.lane, j.seq LIMIT ${CAUSE_PAGE}::int`;
+          for (const j of page) causes.add('pending', parsedOf(j), j.docNo);
+          if (page.length < CAUSE_PAGE) break;
+          after = BigInt(page[page.length - 1].seq);
+        }
+      }
+      for (const state of [...OPEN_DIFFERENCE_STATES, 'ACCEPTED', 'RESOLVED'] as const) {
+        let at: { foundAt: Date; id: string } | null = null;
+        for (;;) {
+          const page: { id: string; kind: string; foundAt: Date; tally: Prisma.JsonValue; voucherLinkId: string }[] = await this.prisma.tallyDifference.findMany({
+            where: { companyId, mode, state, ...(at ? { foundAt: { lte: at.foundAt }, OR: [{ foundAt: { lt: at.foundAt } }, { foundAt: at.foundAt, id: { lt: at.id } }] } : {}) },
+            orderBy: [{ foundAt: 'desc' }, { id: 'desc' }],
+            take: CAUSE_PAGE,
+            select: { id: true, kind: true, foundAt: true, tally: true, voucherLinkId: true },
+          });
+          const left = state === 'RESOLVED' ? page.filter((d) => d.kind !== 'EDITED') : [];
+          const gone = left.length
+            ? new Set((await this.prisma.tallyVoucherLink.findMany({ where: { id: { in: left.map((d) => d.voucherLinkId) }, deleted: true }, take: left.length, select: { id: true } })).map((l) => l.id))
+            : new Set<string>();
+          for (const d of page) {
+            const p = d.tally as unknown as ParsedVoucher;
+            if (state === 'ACCEPTED') causes.add('accepted', p);
+            else if (state === 'RESOLVED') {
+              if (d.kind !== 'EDITED' && !gone.has(d.voucherLinkId)) causes.add('leftOut', p);
+            } else causes.add(({ EDITED: 'edited', DIRECT: 'direct', DELETED: 'deleted', SAME_REFERENCE: 'sameReference', IDENTITY_MISMATCH: 'mismatch' } as const)[d.kind as 'EDITED'], p);
+          }
+          if (page.length < CAUSE_PAGE) break;
+          at = page[page.length - 1];
+        }
+      }
     }
-    const unsentIds = [...latestApp.values()].filter((j) => notes.has(j.id)).map((j) => j.id);
-    const unsent: CauseBook['unsent'] = [];
-    for (const part of chunks(unsentIds)) {
-      for (const j of await db.tallyJob.findMany({ where: { id: { in: part } } })) unsent.push({ docNo: j.docNo, p: parsedOf(j) });
+    const unsent: { docNo: string; note: string }[] = [];
+    let after = BigInt(0);
+    for (;;) {
+      const page = await this.prisma.tallyJob.findMany({
+        where: { companyId, mode, resolvedNote: { not: null }, lane: 'VOUCHER', state: 'RESOLVED', seq: { gt: after } },
+        orderBy: [{ companyId: 'asc' }, { mode: 'asc' }, { seq: 'asc' }],
+        take: CAUSE_PAGE,
+        select: { id: true, ref: true, seq: true, docNo: true, resolvedNote: true, compareTo: true, payloadXml: true },
+      });
+      // Only where nothing newer of the document exists: a later change is what the app holds
+      const latest = page.length ? await this.queue.readLatest(this.prisma, conn, page.map((j) => j.ref)) : new Map();
+      for (const j of page) {
+        if (latest.get(j.ref)?.id !== j.id) continue;
+        if (unsent.length < MAX_ROWS) unsent.push({ docNo: j.docNo, note: j.resolvedNote! });
+        if (wanted) causes.add('unsent', parsedOf(j as Pick<TallyJob, 'compareTo' | 'payloadXml'>), j.docNo);
+      }
+      if (page.length < CAUSE_PAGE) return unsent;
+      after = page[page.length - 1].seq;
     }
-    const p = (d: { tally: unknown }) => d.tally as unknown as ParsedVoucher;
-    return {
-      ledgerName, itemName,
-      pending: pendingJobs.map((j) => ({ docNo: j.docNo, p: parsedOf(j) })),
-      open: diffs.filter((d) => (OPEN_DIFFERENCE_STATES as string[]).includes(d.state)).map((d) => ({ kind: d.kind, p: p(d) })),
-      accepted: diffs.filter((d) => d.state === 'ACCEPTED').map(p),
-      leftOut: resolvedOthers.filter((d) => !gone.has(d.voucherLinkId)).map(p),
-      unsent,
-    };
   }
 
-  /** Only the latest 30 runs per company are kept, with their read requests. */
+  /** Only the latest 30 runs per company are kept, with their read requests. One is added per run, so a batch keeps up. */
   private async prune(db: Db, companyId: string) {
-    // Only the runs past the latest 30, at most PRUNE_BATCH a time: one is added per run, so a batch keeps up
-    const runs = await db.tallyNightlyRun.findMany({ where: { companyId }, orderBy: [{ at: 'desc' }, { id: 'desc' }], select: { id: true }, skip: KEEP_RUNS, take: PRUNE_BATCH });
-    const old = runs.map((r) => r.id);
+    const runs = await db.tallyNightlyRun.findMany({ where: { companyId }, orderBy: [{ at: 'desc' }, { id: 'desc' }], take: KEEP_RUNS + PRUNE_BATCH, select: { id: true, state: true } });
+    const old = runs.slice(KEEP_RUNS).filter((r) => r.state !== 'WAITING_FOR_TALLY').map((r) => r.id);
     if (!old.length) return;
     await db.tallyReadRequest.deleteMany({ where: { runId: { in: old } } });
     await db.tallyNightlyRun.deleteMany({ where: { id: { in: old } } });
   }
 }
+
+type Request = Pick<TallyReadRequest, 'id' | 'runId'>;
+/** Links not listed and dated outside the lists: of this epoch, and (after a restore) of an older one that may have been lost with it. */
+interface Outside { notShown: number; unsure: number }
+interface MissingRow { id: string | null; masterId: bigint | null; alterId: bigint | null; date: Date | null; voucherType: string | null; deleted: boolean | null; lastReadAt: Date | null; last: bigint | null; n: number }
+
+/** The error on a list the service asked again month by month because it was larger than an upload may be. */
+export const SPLIT_BY_MONTH = 'Asked again month by month: larger than an upload may be.';

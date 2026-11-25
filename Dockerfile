@@ -21,6 +21,8 @@ RUN apk add --no-cache openssl
 WORKDIR /app
 
 ENV NODE_ENV=production
+# The process runs in UTC (P9): the code never reads the machine's zone, and this keeps any stray local time predictable
+ENV TZ=UTC
 ENV PORT=4011
 
 COPY --from=builder /app/package*.json ./

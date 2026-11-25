@@ -1,10 +1,9 @@
 /**
  * Choice ERP tally-sync constants. Labels shown to people live in modules/tally/domain/labels.ts, Tally's names per
  * company in modules/tally/domain/mapping.ts.
+ *
+ * The business zone (BUSINESS_TIME_ZONE, an IANA name) is read and checked by common/utils/date.util.ts, never here.
  */
-
-// Business day boundaries (Asia/Kolkata = UTC+05:30)
-export const BUSINESS_TZ_OFFSET_MINUTES = Number(process.env.BUSINESS_TIMEZONE_OFFSET_MINUTES ?? 330);
 
 export const COMPANIES = ['CTL', 'FS'];
 export const DEFAULT_COMPANY = 'CTL';
@@ -41,6 +40,14 @@ export const ERROR_CODES = {
   SERIES_NOT_HIGHER: 'SERIES_NOT_HIGHER',
   CONNECTION_EXISTS: 'CONNECTION_EXISTS',
   RANGE_TOO_LARGE: 'RANGE_TOO_LARGE',
+  TALLY_QUEUE_NOT_EMPTY: 'TALLY_QUEUE_NOT_EMPTY',
+  TALLY_COMPANY_CONFIRM: 'TALLY_COMPANY_CONFIRM',
+  NAME_FIX_NOT_FOUND: 'NAME_FIX_NOT_FOUND',
+  PULL_CURSOR_NOT_FOUND: 'PULL_CURSOR_NOT_FOUND',
+  NOT_PARKED: 'NOT_PARKED',
+  NOT_HELD: 'NOT_HELD',
+  RESTORE_NOT_READ: 'RESTORE_NOT_READ',
+  DIFFERENCE_CHANGED: 'DIFFERENCE_CHANGED',
   // The agent's (agent protocol section 2)
   NOT_PAIRED: 'NOT_PAIRED',
   LEASE_LOST: 'LEASE_LOST',

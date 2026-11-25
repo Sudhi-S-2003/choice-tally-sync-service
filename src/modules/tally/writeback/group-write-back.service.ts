@@ -2,8 +2,9 @@ import { Injectable, Logger } from '@nestjs/common';
 import { CustomerGroupClient } from '../../../infrastructure/clients/customer-group.client';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 
-/** At most this many write-backs per round. */
+/** Write-backs read in one statement, and how many pages one round tries. */
 const BATCH = 20;
+const PAGES = 5;
 
 /**
  * After a customer's group move reaches Tally (business logic 7.1, demo connector.ts markSynced), customer-receivables is
@@ -39,12 +40,26 @@ export class GroupWriteBackService {
       this.note('SERVICE_JWT_PRIVATE_KEY is not set: customer group write-backs wait');
       return 0;
     }
-    const jobs = await this.prisma.tallyJob.findMany({
-      where: { writeBack: 'PENDING' },
-      orderBy: { seq: 'asc' },
-      take: BATCH,
-      select: { id: true, companyId: true, docId: true, docNo: true, payloadXml: true },
-    });
+    let settled = 0;
+    let after = BigInt(0);
+    for (let i = 0; i < PAGES; i++) {
+      const jobs = await this.prisma.tallyJob.findMany({
+        where: { writeBack: 'PENDING', seq: { gt: after } },
+        orderBy: { seq: 'asc' },
+        take: BATCH,
+        select: { id: true, seq: true, companyId: true, docId: true, docNo: true, payloadXml: true },
+      });
+      const page = await this.tell(jobs);
+      settled += page.settled;
+      // Nobody answers: the same holds for the rest of this round. One customer that is refused holds up none of the others
+      if (page.unreachable || jobs.length < BATCH) break;
+      after = jobs[jobs.length - 1].seq;
+    }
+    if (settled) this.lastProblem = null;
+    return settled;
+  }
+
+  private async tell(jobs: { id: string; companyId: string; docId: string; docNo: string; payloadXml: string }[]): Promise<{ settled: number; unreachable: boolean }> {
     let settled = 0;
     for (const j of jobs) {
       const group = /<PARENT>([^<]*)<\/PARENT>/.exec(j.payloadXml)?.[1]?.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'");
@@ -62,13 +77,11 @@ export class GroupWriteBackService {
         settled++;
       } else {
         await this.prisma.tallyJob.updateMany({ where: { id: j.id, writeBack: 'PENDING' }, data: { writeBackNote: `Waits: ${res.code}. Tried again each minute.` } });
-        this.note(`Customer group write-back for ${j.docNo} waits: ${res.code}`);
-        // The same cause holds for the rest of this round
-        break;
+        this.note(`Customer group write-back waits: ${res.code}`);
+        if (!res.code.startsWith('HTTP_') || res.code === 'HTTP_401' || res.code === 'HTTP_403') return { settled, unreachable: true };
       }
     }
-    if (settled) this.lastProblem = null;
-    return settled;
+    return { settled, unreachable: false };
   }
 
   private done(id: string, note: string) {

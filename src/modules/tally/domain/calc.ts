@@ -5,6 +5,8 @@
 export const round2 = (n: number) => Math.round(Number((n * 100).toPrecision(12))) / 100;
 export const round3 = (n: number) => Math.round(Number((n * 1000).toPrecision(12))) / 1000;
 
+export const round4 = (n: number) => Math.round(Number((n * 10_000).toPrecision(12))) / 10_000;
+
 /** Equal to the paisa: what the pre-flight check means by "matches". */
 export const near = (a: number, b: number) => Math.abs(a - b) < 0.005;
 

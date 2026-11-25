@@ -1,4 +1,5 @@
 // The queue's fixed rules (demo outbox.ts, connector.ts): which states are done, which errors retry, how long to wait.
+import { BUSINESS_ZONE, wallClock } from '../../../common/utils/date.util';
 import type { ProblemSubject, TallyErrorCode, TallyJobKind, TallyJobState, TallyLane } from './types';
 
 /** Something a person must fix before this document can go to Tally. Never blocks the document itself. */
@@ -14,6 +15,20 @@ export class TallyWait extends Error {}
 /** A job in one of these no longer blocks anything waiting for it. */
 export const DONE_STATES: TallyJobState[] = ['SYNCED', 'VERIFIED', 'DRIFT', 'RESOLVED', 'SUPERSEDED'];
 export const isDone = (state: TallyJobState) => DONE_STATES.includes(state);
+
+/**
+ * A number of a series no longer waited for: done, or withdrawn (D-N10: the document was cancelled before its voucher left, so its
+ * number never reaches Tally and is never used again). Only the series order reads this: what depends on a withdrawn job (its
+ * receipt, say) is not released by it, it waits for a person.
+ */
+export const SERIES_DONE_STATES: TallyJobState[] = [...DONE_STATES, 'WITHDRAWN'];
+export const isSeriesDone = (state: TallyJobState) => SERIES_DONE_STATES.includes(state);
+
+/** A CREATE in one of these, never sent (outcome known, no Tally id, Tally never stopped on it), is withdrawn when its document is cancelled (D-N10). */
+export const WITHDRAWABLE_STATES: TallyJobState[] = ['QUEUED', 'HELD', 'FAILED', 'DLQ'];
+
+/** Confirmed by Tally: the latest of these by our own sequence is what the app and Tally last agreed on for a document. */
+export const CONFIRMED_STATES: TallyJobState[] = ['SYNCED', 'VERIFIED', 'DRIFT'];
 
 /** Waiting to reach Tally: what the "not yet in Tally" count shows. */
 export const PENDING_STATES: TallyJobState[] = ['QUEUED', 'HELD', 'SENDING', 'FAILED', 'DLQ'];
@@ -31,9 +46,64 @@ export const SUPERSEDABLE_STATES: TallyJobState[] = ['QUEUED', 'HELD', 'FAILED',
 /** Tally away: retried with backoff, and the rest of the queue waits without using retries. */
 export const DOWN_CODES: TallyErrorCode[] = ['TALLY_DOWN', 'COMPANY_NOT_OPEN', 'NO_REPLY'];
 export const isDownCode = (code: string | null | undefined) => !!code && (DOWN_CODES as string[]).includes(code);
+/** Away as a whole: what failed only for this goes back in line when Tally is there again. Never a step that got no answer from a Tally that is there */
+export const AWAY_CODES: TallyErrorCode[] = ['TALLY_DOWN', 'COMPANY_NOT_OPEN'];
 
 /** Pre-flight: never reaches Tally. */
 export const PREFLIGHT_CODES: TallyErrorCode[] = ['NO_TALLY_NAME', 'UNKNOWN_UNIT', 'AMOUNT_MISMATCH', 'BUILD_FAILED'];
+
+/** A stop, a change found in Tally, or an unsafe voucher type holds the job itself: nothing releases it but what the code says. */
+export const KEPT_HOLDS: TallyErrorCode[] = ['TALLY_STOPPED_ON_IT', 'CHANGED_IN_TALLY'];
+
+/** A lease that ran out because the agent was gone is looked up and goes on at most this often, then a person (P4 4.2). */
+export const MAX_LOST_REPLIES = 2;
+/** Two stops of one agent's Tally inside this: nothing is leased and nothing read until a person resumes (P4 4.3). */
+export const STOP_WINDOW_MS = 30 * 60 * 1000;
+export const STOPS_TO_BREAK = 2;
+export const KEEP_STOPS = 5;
+/** What was confirmed this long before Tally restarted is read back again before anything new is sent (P4 4.4). */
+export const RECHECK_BEFORE_MS = 10 * 60 * 1000;
+/** Counters not heard for this long were silent: the first ones after it are treated as a restart. The agent sends them every minute. */
+export const SILENCE_MS = 3 * 60 * 1000;
+
+/** A read Tally was away for, or whose answer was an error, is asked again not sooner than this; at once when Tally is back. */
+export const READ_PAUSE_MS = 60 * 1000;
+
+/** The agent's word that it can ask for known vouchers beside the one looked up (hello tally.kinds), to see whether the open period shows its date. */
+export const WITNESS = 'WITNESS';
+/** Known vouchers asked for on each side of a date. */
+export const WITNESSES_A_SIDE = 2;
+/** The open period does not show a date: looked at again after as long as it has been so, at least this, at most that. */
+export const HIDDEN_PAUSE_MS = 60 * 1000;
+export const HIDDEN_MAX_PAUSE_MS = 15 * 60 * 1000;
+/** Still not shown after this long: the house alert, once. */
+export const HIDDEN_ALERT_MS = 30 * 60 * 1000;
+/** A change whose voucher was edited between its look-up and its sending is looked up again this often; then it goes on that one comparison. */
+export const MAX_MOVED = 3;
+/** Fewer known vouchers than this all gone is a deletion, never a restore: the night list says. */
+export const FEW_KNOWN = 5;
+/** An answer that could not be worked here is tried again this often (a lock or an owner that was busy: the second), then a person. */
+export const MAX_FAILURES = 5;
+export const MAX_BUSY = 30;
+/** Tally, open, gives no change counter for this long: said, and the house alert. */
+export const NO_COUNTER_MS = 60 * 60 * 1000;
+/** An owner's view not read whole for this many rounds: the house alert. */
+export const VIEW_ROUNDS = 5;
+
+/** In office hours, the next scan of Tally not before this many times the last one's length (P4 5.4: 1%). */
+export const SCAN_BUDGET = 100;
+/** A window of at most this many changes brings whole vouchers (P4 3.6.3). */
+export const FULL_WINDOW = 100;
+/** Whole vouchers asked for in one read (P4 3.6.3). */
+export const BODIES_PER_READ = 50;
+/** A voucher type with more rows than this is listed month by month (P4 6.1). */
+export const TILE_ROWS = 10_000;
+
+/** The office hours of the Tally PC on the business zone's clock: "09:00-20:00". Outside them a scan is free to run. */
+export function officeHours(spec: string | undefined): { from: string; to: string } {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/.exec((spec ?? '').trim());
+  return m ? { from: `${m[1]}:${m[2]}`, to: `${m[3]}:${m[4]}` } : { from: '09:00', to: '20:00' };
+}
 
 export const MAX_ATTEMPTS = 5;
 /** 2, 4, 8, 16 seconds (demo connector.ts retryLater: 2^attempts). */
@@ -84,18 +154,12 @@ export function parseWait(entry: string): { ref: string; label: string } | null 
   return { ref: `${parsed.kind}:${docId}`, label: parsed.docId.slice(sep + 1) };
 }
 
-/** Indian business date (YYYY-MM-DD) of an instant. */
-export const istDate = (d: Date = new Date()) => new Date(d.getTime() + 330 * 60_000).toISOString().slice(0, 10);
-
-/** Minutes after midnight, Indian time. */
-export const istMinutes = (d: Date = new Date()) => {
-  const t = new Date(d.getTime() + 330 * 60_000);
-  return t.getUTCHours() * 60 + t.getUTCMinutes();
-};
-
-/** Inside one of the mapping's backup windows ({ from: "22:00", to: "22:30" }, Indian time). A window may cross midnight. */
-export function inBackupWindow(windows: { from: string; to: string }[], now: Date): boolean {
-  const m = istMinutes(now);
+/**
+ * Inside one of the mapping's backup windows ({ from: "22:00", to: "22:30" }, on the business zone's clock). A window may cross
+ * midnight. The minutes come from the date module's wallClock (P9): never a fixed offset.
+ */
+export function inBackupWindow(windows: { from: string; to: string }[], now: Date, zone: string = BUSINESS_ZONE): boolean {
+  const m = wallClock(zone, now).minutes;
   const mins = (s: string) => {
     const [h, mm] = s.split(':').map(Number);
     return h * 60 + (mm || 0);

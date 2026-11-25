@@ -9,7 +9,7 @@ import { ExternalAuthGuard, RequestAgent } from '../../../common/guards/external
 import { PermissionsGuard } from '../../../common/guards/permissions.guard';
 import { SafeIdPipe } from '../../../common/pipes/safe-id.pipe';
 import { AgentService } from './agent.service';
-import { HelloDto, LeaseDto, ReadRequestsQueryDto, ResultDto, UploadDto } from './dto/agent.dto';
+import { CountersDto, HelloDto, LeaseDto, ReadRequestsQueryDto, ResultDto, UploadDto } from './dto/agent.dto';
 
 /**
  * Every /tally-agent/* route (agent-protocol.md). External app tokens only (ExternalAuthGuard): a user token is 401 here.
@@ -28,6 +28,14 @@ export class TallyAgentController {
   @ApiOperation({ summary: 'Agent: version, Tally reachable, companies loaded, journal; answers with pairings' })
   hello(@CurrentAgent() agent: RequestAgent, @Body() body: HelloDto) {
     return this.agent.hello(agent, body);
+  }
+
+  @Post('counters')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_AGENT_STATUS)
+  @ApiOperation({ summary: 'Agent: Tally’s change counters per company, when one moved or every minute' })
+  counters(@CurrentAgent() agent: RequestAgent, @Body() body: CountersDto) {
+    return this.agent.counters(agent, body);
   }
 
   @Post('lease')
@@ -49,7 +57,7 @@ export class TallyAgentController {
 
   @Get('read-requests')
   @RequirePermissions(PERMISSIONS.TALLY_AGENT_UPLOAD)
-  @ApiOperation({ summary: 'Agent: exports to run (regular read, day, masters, balances, stock)' })
+  @ApiOperation({ summary: 'Agent: exports to run (changes, lists by type, whole vouchers, voucher types, masters), most urgent first' })
   readRequests(@CurrentAgent() agent: RequestAgent, @Query() q: ReadRequestsQueryDto) {
     return this.agent.readRequests(agent, q.companies, q.limit);
   }

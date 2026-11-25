@@ -52,8 +52,12 @@ export function orderByKeyset(field: string, sortOrder: 'asc' | 'desc', nullable
  * The where clause that continues after a position, for a query ordered by orderByKeyset(field, sortOrder, nullable).
  * Rows sharing the sort value are separated by id, so nothing repeats or goes missing between pages, even as new rows
  * arrive. Convert the value with `cast` when the column is a date or a decimal.
- *  - A non-null position: rows past the value, rows with the same value past the id, and (nullable only) every null row,
- *    because nulls come last.
+ *  - A non-null position: rows past the value, and rows with the same value past the id. The value's own bound is stated
+ *    beside the OR, which implies it: PostgreSQL starts an index scan at a plain bound, but not at an OR, which it only
+ *    filters by. Without the bound a deep page read every row before it (428,000 for one page of 51, PostgreSQL 18,
+ *    24 Nov 2026).
+ *  - A non-null position on a nullable column: the same, so the null rows are NOT in it. They come after the last of
+ *    these, so the caller continues with keysetNulls when its page is not full (pageOrCursor does).
  *  - A null position (nullable only): the remaining null rows, past the id.
  */
 export function keysetWhere(
@@ -69,10 +73,14 @@ export function keysetWhere(
     return { [field]: null, id: { [op]: position.id } };
   }
   const value = cast(position.value);
-  const after: Record<string, unknown>[] = [{ [field]: { [op]: value } }, { [field]: value, id: { [op]: position.id } }];
-  if (nullable) after.push({ [field]: null });
-  return { OR: after };
+  return {
+    [field]: { [sortOrder === 'desc' ? 'lte' : 'gte']: value },
+    OR: [{ [field]: { [op]: value } }, { [field]: value, id: { [op]: position.id } }],
+  };
 }
+
+/** The null block of a nullable column: what follows the last row with a value (nulls come last in both directions). */
+export const keysetNulls = (field: string): Record<string, unknown> => ({ [field]: null });
 
 /**
  * Turns limit + 1 fetched rows into a page: ask for one more than the limit, so the end is known without a COUNT.

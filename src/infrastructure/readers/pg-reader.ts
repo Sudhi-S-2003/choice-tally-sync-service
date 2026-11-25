@@ -2,10 +2,15 @@ import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Pool, PoolClient, types } from 'pg';
 import { ERROR_CODES } from '../../common/constants/business.constants';
 
-// Prisma DateTime columns are timestamp(3) without time zone holding UTC: parse them as UTC
-types.setTypeParser(1114, (value: string) => new Date(`${value.replace(' ', 'T')}Z`));
-// DATE columns are business dates: keep the text, a Date would pick up the server's time zone
+// The pg-reader pattern (P9, choice-doc plans/DATES-AND-TIME.md section 12):
+// - DATE (1082) columns are business dates: kept as YYYY-MM-DD text, never a Date, which would pick up a zone;
+// - timestamptz (1184), every owner's instant column since 0.1.0: a Date for the exact moment. The text pg sends carries its
+//   offset, so the moment does not depend on the session's zone or the machine's. pg's own parser (postgres-date) reads it;
+// - instants go into SQL as RFC 3339 text cast with ::timestamptz.
+// No view read here returns timestamp without time zone (1114) any more, so it has no parser of its own.
 types.setTypeParser(1082, (value: string) => value);
+const parseTimestamptz = types.getTypeParser(1184, 'text');
+types.setTypeParser(1184, (value: string) => parseTimestamptz(value));
 // NUMERIC money and quantities as numbers: the voucher builders recompute them to the paisa with the demo's round2, as the
 // demo does with its own numbers. Counts (bigint) as numbers too
 types.setTypeParser(1700, (value: string) => Number(value));

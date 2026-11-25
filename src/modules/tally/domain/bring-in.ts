@@ -2,9 +2,9 @@
 // services/tally/bringIn.ts). This file is pure: it classifies the Tally voucher by its type with the company's mapping,
 // resolves names through a lookup it is given, refuses in the demo's words, and returns the owner steps in order (stock first,
 // money last). It calls nobody: bring-in.service.ts runs the steps, every one with dryRun first.
-import { round2, round3 } from './calc';
+import { round2, round3, round4 } from './calc';
 import type { MappingData, TallyJobKind } from './types';
-import type { ParsedLedgerLine, ParsedVoucher } from './xml';
+import type { ParsedLedgerLine, ParsedStockLine, ParsedVoucher } from './xml';
 
 /** The plain-words reason an entry cannot come in by itself (demo BringInRefused). Nothing was created. */
 export class BringInRefused extends Error {}
@@ -47,6 +47,8 @@ export interface BringInLookup {
   item(stockItem: string): Promise<{ itemId: string; godownId: string; name: string } | null>;
   bank(ledger: string): { id: string; name: string } | null;
   head(ledger: string): { id: string; name: string } | null;
+  /** A voucher type's parent in Tally (the voucher types last read), or null when it is not known. Absent: none is followed. */
+  voucherTypeParent?(name: string): Promise<string | null>;
 }
 
 export const STOCK_IN_PATH = '/inventory/tally-bring-in/stock-in';
@@ -67,14 +69,16 @@ async function itemOf(look: BringInLookup, stockItem: string) {
   return it ?? refuse(`"${stockItem}" is not a product in the app. Add the product first, or resolve this with a note: nothing was created.`);
 }
 
-/** The sales channel a sales voucher type stands for (demo bringInSale). */
-function channelOf(type: string, m: MappingData): 'INSTITUTIONAL' | 'RETAIL' | 'LULU' {
-  if (type === m.voucherTypes.salesRetail) return 'RETAIL';
-  if (type === m.voucherTypes.salesLulu) return 'LULU';
-  return 'INSTITUTIONAL';
+/** A line's selling rate: the one Tally gives when it makes the line's value; else (a discount, a rate Tally shortened) the value over the quantity, to four decimals. */
+function sellingRate(s: ParsedStockLine, qty: number): number {
+  const value = round2(Math.abs(s.amount));
+  const given = s.rate && (s.rate.split('.')[1]?.length ?? 0) <= 4 ? Number(s.rate) : null;
+  return given != null && round2(Math.abs(qty) * given) === value ? given : round4(value / qty);
 }
 
-async function sale(p: ParsedVoucher, m: MappingData, look: BringInLookup): Promise<BringInPlan> {
+type Channel = 'INSTITUTIONAL' | 'RETAIL' | 'LULU';
+
+async function sale(p: ParsedVoucher, channel: Channel, look: BringInLookup): Promise<BringInPlan> {
   const number = p.number ?? refuse('This sale has no voucher number in Tally.');
   const c = await customerOf(look, p.party);
   // The owner takes at least one line: an empty list would be its validation error (400), not a refusal in words
@@ -85,12 +89,12 @@ async function sale(p: ParsedVoucher, m: MappingData, look: BringInLookup): Prom
     const qty = round3(Math.abs(s.qty));
     if (!qty) refuse(`${it.name}: this line of the Tally sale has no quantity.`);
     // Tally's own value goes too, so order-sales checks it is quantity × a rate the app can hold (demo bringInSale)
-    lines.push({ itemId: it.itemId, godownId: it.godownId, qty, rate: round2(Math.abs(s.amount) / qty), value: round2(Math.abs(s.amount)) });
+    lines.push({ itemId: it.itemId, godownId: it.godownId, qty, rate: sellingRate(s, qty), value: round2(Math.abs(s.amount)) });
   }
   const tallyTotal = round2(Math.abs(partyLine(p, p.party)?.amount ?? 0));
   return {
     kind: 'SALES',
-    steps: [{ step: 'sale', owner: 'order', path: '/orders/tally-bring-in', main: true, body: { customerId: c.id, channel: channelOf(p.voucherType, m), invoiceNo: number, lines, tallyTotal } }],
+    steps: [{ step: 'sale', owner: 'order', path: '/orders/tally-bring-in', main: true, body: { customerId: c.id, channel, invoiceNo: number, lines, tallyTotal } }],
   };
 }
 
@@ -162,7 +166,7 @@ async function creditNote(p: ParsedVoucher, look: BringInLookup): Promise<BringI
   for (const s of p.stock) {
     const it = await itemOf(look, s.item);
     if (agst) lines.push({ itemId: it.itemId, qty: round3(s.qty) });
-    else lines.push(s.qty ? { itemId: it.itemId, qty: round3(s.qty), rate: round2(Math.abs(s.amount) / s.qty) } : { itemId: it.itemId, value: round2(Math.abs(s.amount)) });
+    else lines.push(s.qty ? { itemId: it.itemId, qty: round3(s.qty), rate: sellingRate(s, round3(s.qty)) } : { itemId: it.itemId, value: round2(Math.abs(s.amount)) });
   }
   return {
     kind: 'CREDIT_NOTE',
@@ -225,16 +229,54 @@ async function stockJournal(p: ParsedVoucher, look: BringInLookup): Promise<Brin
  * here, before any owner is called: an unknown party, product, bank or head refuses at once.
  */
 export async function planBringIn(p: ParsedVoucher, masterId: number, m: MappingData, look: BringInLookup): Promise<BringInPlan> {
+  const what = await kindOf(p.voucherType, m, look);
+  switch (what?.kind) {
+    case 'SALES': return sale(p, what.channel ?? refuse(`"${p.voucherType}" is a sales type that is not under one of the app's sales types, so the app cannot tell whether the sale is institutional, retail or Lulu. Resolve this with a note.`), look);
+    case 'RECEIPT': return receipt(p, look);
+    case 'PURCHASE': return bill(p, masterId, look);
+    case 'CREDIT_NOTE': return creditNote(p, look);
+    case 'PAYMENT': return payment(p, look);
+    case 'CONTRA': return contra(p, look);
+    case 'STOCK_JOURNAL': return stockJournal(p, look);
+    default: return refuse(`The app has no document for a "${p.voucherType}" voucher. Resolve this with a note.`);
+  }
+}
+
+/** Tally's own voucher types every company has: the root a type of its own is made under. */
+const BASE_TYPES: Record<string, TypeKind> = {
+  sales: 'SALES', receipt: 'RECEIPT', purchase: 'PURCHASE', 'credit note': 'CREDIT_NOTE', payment: 'PAYMENT', contra: 'CONTRA', 'stock journal': 'STOCK_JOURNAL',
+};
+type TypeKind = 'SALES' | 'RECEIPT' | 'PURCHASE' | 'CREDIT_NOTE' | 'PAYMENT' | 'CONTRA' | 'STOCK_JOURNAL';
+/** A type's parents followed at most this far: Tally nests a type under another, and a loop is never followed. */
+const MAX_TYPE_DEPTH = 5;
+const sameType = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/**
+ * What a voucher is, by its type (D-N7, S1-16). The app's own types first, the type itself then each parent in turn: entries typed
+ * in Tally use types of their own (and their own prefixes, so they never take an app number), made under the app's types or under
+ * Tally's base ones; such an entry is brought in by what it is, with every check of its kind as for the app's own type. A sale's
+ * channel comes only from one of the app's three sales types: under Tally's plain Sales it is null, and refused in words.
+ */
+export async function kindOf(type: string, m: MappingData, look: Pick<BringInLookup, 'voucherTypeParent'>): Promise<{ kind: TypeKind; channel: Channel | null } | null> {
   const t = m.voucherTypes;
-  const type = p.voucherType;
-  if (type === t.salesInstitutional || type === t.salesRetail || type === t.salesLulu) return sale(p, m, look);
-  if (type === t.receipt) return receipt(p, look);
-  if (type === t.purchase) return bill(p, masterId, look);
-  if (type === t.creditNote) return creditNote(p, look);
-  if (type === t.payment) return payment(p, look);
-  if (type === t.contra) return contra(p, look);
-  if (type === t.stockJournal) return stockJournal(p, look);
-  return refuse(`The app has no document for a "${type}" voucher. Resolve this with a note.`);
+  const mapped = (name: string): { kind: TypeKind; channel: Channel | null } | null => {
+    if (sameType(name, t.salesInstitutional)) return { kind: 'SALES', channel: 'INSTITUTIONAL' };
+    if (sameType(name, t.salesRetail)) return { kind: 'SALES', channel: 'RETAIL' };
+    if (sameType(name, t.salesLulu)) return { kind: 'SALES', channel: 'LULU' };
+    const other = ([['RECEIPT', t.receipt], ['PURCHASE', t.purchase], ['CREDIT_NOTE', t.creditNote], ['PAYMENT', t.payment], ['CONTRA', t.contra], ['STOCK_JOURNAL', t.stockJournal]] as const).find(([, n]) => sameType(name, n));
+    return other ? { kind: other[0], channel: null } : null;
+  };
+  const seen = new Set<string>();
+  let name: string | null = type;
+  for (let depth = 0; name && depth <= MAX_TYPE_DEPTH && !seen.has(name.toLowerCase()); depth++) {
+    const hit = mapped(name);
+    if (hit) return hit;
+    seen.add(name.toLowerCase());
+    const base = BASE_TYPES[name.trim().toLowerCase()];
+    if (base) return { kind: base, channel: null };
+    name = look.voucherTypeParent ? await look.voucherTypeParent(name) : null;
+  }
+  return null;
 }
 
 /** The idempotency key of one step in its owner: unique per company there, so a repeat returns the first result. */
@@ -242,6 +284,8 @@ export const sourceRequestIdOf = (differenceId: string, step: string) => `tally-
 
 /** What the difference keeps while and after it is brought in (TallyDifference.bringIn). No amounts are shown from it. */
 export interface BringInState {
+  /** Tally's version the steps were made from: what the new document is judged by, whatever Tally holds by then. */
+  planned?: ParsedVoucher;
   kind: TallyJobKind;
   steps: BringInStep[];
   /** Steps the owner applied, in order, with what it answered. */

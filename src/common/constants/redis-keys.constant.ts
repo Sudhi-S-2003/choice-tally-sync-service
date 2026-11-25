@@ -27,4 +27,7 @@ export const REDIS_KEYS = {
 
   /** Calls per agent across /tally-agent/*, counted per hour (agent protocol section 2). */
   agentRateLimit: (clientId: string) => `choice:${ENV}:tally:rate_limit:agent:${clientId}`,
+
+  /** A channel, not a key: the company whose queue changed, for the pods whose agent waits on it (queue/wake.service.ts). */
+  queueWake: () => `choice:${ENV}:tally:wake:queue`,
 } as const;

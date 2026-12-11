@@ -1,0 +1,27 @@
+<!-- 0.2.0 step 5-5 T0, 9 Dec 2026: TallyPrime 7.2 (Educational) on the owner's local copy of the production books, read only (nothing written).
+     Reduced to the elements tally-sync reads and the shape TallyPrime wrote them in (MASTERID and ALTERID with a space before the number, the
+     NAME attribute beside LANGUAGENAME.LIST); client names, ids and amounts masked; group names are Tally defaults. TALLY-DATA-CHECK 6k. -->
+<ENVELOPE>
+ <HEADER>
+  <VERSION>1</VERSION>
+  <STATUS>1</STATUS>
+ </HEADER>
+ <BODY>
+  <DATA>
+   <COLLECTION>
+    <LEDGER NAME="Masked Party One" RESERVEDNAME="">
+     <GUID>fdf6aa3e-a8ad-4f35-a0a0-0d4092966cd1-0000a001</GUID>
+     <PARENT>Sundry Debtors</PARENT>
+     <MASTERID> 40961</MASTERID>
+     <OPENINGBALANCE>-1250.00</OPENINGBALANCE>
+     <CLOSINGBALANCE>-3417.50</CLOSINGBALANCE>
+     <LANGUAGENAME.LIST>
+      <NAME.LIST TYPE="String">
+       <NAME>Masked Party One</NAME>
+      </NAME.LIST>
+     </LANGUAGENAME.LIST>
+    </LEDGER>
+   </COLLECTION>
+  </DATA>
+ </BODY>
+</ENVELOPE>

@@ -33,6 +33,8 @@ const EVENT_DOCS: Record<string, (f: Payload) => { kind: TallyJobKind; id: strin
   // compliance: an IRN or e-way bill given or cancelled changes the voucher (an alteration)
   'choice.compliance.document_minted': (f) => [...one('SALES', f.orderId), ...one('CREDIT_NOTE', f.creditNoteId)],
   'choice.compliance.einvoice_cancelled': (f) => [...one('SALES', f.orderId), ...one('CREDIT_NOTE', f.creditNoteId)],
+  // 0.2.0 piece 13a: an e-way bill cancelled alters its sale (the e-way bill dropped in Tally too)
+  'choice.compliance.eway_bill_cancelled': (f) => one('SALES', f.orderId),
   // customer-receivables: receipts, credit notes (and the cash paid back on one), office cash vouchers
   'choice.customer.receipt_minted': (f) => one('RECEIPT', f.receiptId),
   'choice.customer.credit_note_issued': (f) => [...one('CREDIT_NOTE', f.creditNoteId), ...one('CN_REFUND', f.creditNoteId)],

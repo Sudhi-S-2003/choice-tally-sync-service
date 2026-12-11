@@ -16,8 +16,9 @@ import { assertRequiredSecrets } from './common/utils/required-secrets.util';
 import { assertCorsConfig, corsOrigin, helmetOptions, registerNoStore, trustProxyHops } from './common/utils/http-security.util';
 import { logFatalCrashes, rootLogger, useJsonLoggerFromBoot } from './infrastructure/logging/logger.config';
 import { registerRequestLogging } from './infrastructure/logging/request-logging';
+import { registerZippedBodies } from './common/utils/zipped-body.util';
 
-// The agent sends Tally's replies and exports as they are, up to 5 MB of XML in one body (agent protocol sections 5 and 10)
+// The connector sends Tally's replies and exports as they are, up to 5 MB of XML in one body (connector protocol sections 5 and 10)
 const BODY_LIMIT_BYTES = 8 * 1024 * 1024;
 
 const flatten = (errors: ValidationError[], prefix = ''): string[] =>
@@ -41,6 +42,7 @@ async function bootstrap() {
 
   registerRequestLogging(fastifyAdapter.getInstance());
   registerNoStore(fastifyAdapter.getInstance());
+  registerZippedBodies(fastifyAdapter.getInstance());
 
   // abortOnError off: a refused start rejects here and exits with code 1.
   const app = await NestFactory.create<NestFastifyApplication>(AppModule, fastifyAdapter, { bufferLogs: true, abortOnError: false });
@@ -77,10 +79,11 @@ async function bootstrap() {
   app.useGlobalInterceptors(new TransformInterceptor());
   app.enableShutdownHooks();
 
-  if (process.env.NODE_ENV !== 'production') {
+  // The API description at /docs only when SWAGGER_ENABLED=true (0.2.0 piece 12): off by default, in every environment
+  if (process.env.SWAGGER_ENABLED === 'true') {
     const config = new DocumentBuilder()
       .setTitle('Choice ERP: Tally Sync Service')
-      .setDescription('Queue, conversion and console for the Tally books; the Tally agent’s protocol')
+      .setDescription('Queue, conversion and console for the Tally books; the Tally connector’s protocol')
       .setVersion(SERVICE_METADATA.version)
       .addBearerAuth()
       .addCookieAuth('access_token')

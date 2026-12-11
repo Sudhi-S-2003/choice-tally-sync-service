@@ -7,11 +7,11 @@ import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { TALLY_AUDIT, TallyAuditService } from '../audit/tally-audit.service';
 import { ConnectionsService } from '../connections/connections.service';
 import { BringInLookup, BringInPlan, BringInRefused, BringInState, BringInStep, planBringIn, sourceRequestIdOf } from '../domain/bring-in';
-import { isWmGodown, Names } from '../domain/mapping';
+import { Names, tidyName } from '../domain/mapping';
 import { refOf } from '../domain/rules';
 import type { Book, CustomerRow, ItemRow, SupplierRow, TallyJobKind } from '../domain/types';
 import type { ParsedVoucher } from '../domain/xml';
-import { MappingService } from '../mapping/mapping.service';
+import { MappingService, spellingOf } from '../mapping/mapping.service';
 import { withCompanyLock } from '../queue/company-lock';
 import { QueueService } from '../queue/queue.service';
 import { OwnerReaderService } from '../sources/owner-reader.service';
@@ -107,6 +107,8 @@ export class BringInService {
       let plan: BringInPlan;
       try {
         const book = await this.mapping.book(this.prisma, conn, now);
+        // Tally's voucher names its ledgers as Tally spells them: ours are compared in that spelling
+        book.spelling = spellingOf(await this.mapping.known(this.prisma, conn.companyId, conn.mode));
         plan = await planBringIn(parsed, masterId, book.mapping, this.lookup(book));
       } catch (e) {
         if (e instanceof BringInRefused) return this.refused(d, user, e.message, null);
@@ -157,7 +159,7 @@ export class BringInService {
       if (res.count) await db.tallyPendingEffect.deleteMany({ where: { differenceId: d.id } });
       if (res.count !== 1) throw settledMeanwhile();
       await this.audit.log(db, conn.companyId, user, TALLY_AUDIT.BROUGHT_IN, `${docNo ?? made?.docId ?? d.number ?? d.voucherType} brought in from Tally voucher ${parsed.number ?? masterId} (${parsed.voucherType}): already in Tally, never queued back.`, {
-        differenceId: d.id, docNo, docId: made?.docId ?? null, ref: made?.docId ? refOf(state!.kind, made.docId) : null,
+        differenceId: d.id, docNo, docId: made?.docId ?? null, ref: made?.docId ? refOf(conn.companyId, state!.kind, made.docId) : null,
       });
     }, { wait: true, timeoutMs: 30_000 });
     if (made?.docId) await this.linkNow(conn, state.kind, made.docId, link.masterId, now, user.id);
@@ -271,29 +273,33 @@ export class BringInService {
       }
       return [...out];
     };
+    // With the name as the ERP's imports keep it: Tally's "ITEM (1)  KG" is the ERP's "ITEM (1) KG" (round trip 10b, 16 Dec 2026). What is
+    // found is still taken only when Names spells it exactly as Tally does
+    const asErp = (candidates: string[]) => [...new Set([...candidates, ...candidates.map(tidyName)])];
     const overridden = (kind: string, candidates: string[]) => book.overrides.filter((o) => o.subjectKind === kind && candidates.includes(o.tallyName)).map((o) => o.subjectId);
     const masters = async <T>(kind: 'LEDGER_CUSTOMER' | 'LEDGER_SUPPLIER' | 'STOCK_ITEM', candidates: string[], overrideKinds: string[]) =>
-      (await this.owners.mastersByNames(kind, companyId, candidates, overrideKinds.flatMap((k) => overridden(k, candidates)))) as T[];
-    // A product at a godown, the demo's itemAt: the active godowns in order (main ones by code, then World Market)
-    const godowns = [...book.godowns.values()].filter((g) => g.is_active !== false).sort((a, b) => Number(isWmGodown(a)) - Number(isWmGodown(b)) || String(a.code ?? '').localeCompare(String(b.code ?? '')) || a.godown_id.localeCompare(b.godown_id));
+      (await this.owners.mastersByNames(kind, companyId, asErp(candidates), overrideKinds.flatMap((k) => overridden(k, candidates)))) as T[];
+    // A product at a godown, the demo's itemAt: the active godowns in the book's order (loadBase reads them main ones by code, then World Market)
+    const godowns = [...book.godowns.values()].filter((g) => g.is_active !== false);
     return {
       officeCash: names.setting('OFFICE_CASH'),
       mdCash: names.setting('MD_CASH'),
       customer: async (ledger) => {
         const rows = await masters<CustomerRow>('LEDGER_CUSTOMER', back('LEDGER_NAME', ledger), ['CUSTOMER']);
-        const c = rows.sort((a, b) => a.customer_id.localeCompare(b.customer_id)).find((r) => names.customer(r) === ledger);
+        // In id order from PostgreSQL (mastersByNames), so the same one is taken every time
+        const c = rows.find((r) => names.customer(r) === ledger);
         return c ? { id: c.customer_id, name: c.name } : null;
       },
       supplier: async (ledger) => {
         const rows = await masters<SupplierRow>('LEDGER_SUPPLIER', back('LEDGER_NAME', ledger), ['SUPPLIER']);
-        const s = rows.sort((a, b) => a.supplier_id.localeCompare(b.supplier_id)).find((r) => names.supplier(r) === ledger);
+        const s = rows.find((r) => names.supplier(r) === ledger);
         return s ? { id: s.supplier_id, name: s.name } : null;
       },
       item: async (stockItem) => {
         const candidates = back('ITEM_NAME', stockItem);
         const prefix = book.mapping.wmPrefix;
         for (const c of [...candidates]) if (prefix && c.startsWith(prefix)) candidates.push(c.slice(prefix.length));
-        const rows = (await masters<ItemRow>('STOCK_ITEM', candidates, ['ITEM', 'WM_ITEM'])).sort((a, b) => a.item_id.localeCompare(b.item_id));
+        const rows = await masters<ItemRow>('STOCK_ITEM', candidates, ['ITEM', 'WM_ITEM']);
         for (const g of godowns) {
           const it = rows.find((r) => names.itemAt(r, g) === stockItem);
           if (it) return { itemId: it.item_id, godownId: g.godown_id, name: it.name };
@@ -310,9 +316,6 @@ export class BringInService {
         const h = [...book.heads.values()].sort((x, y) => Number(x.active === false) - Number(y.active === false)).find((x) => names.head(x, x.head_id) === ledger);
         return h ? { id: h.head_id, name: h.name } : null;
       },
-      // D-N7: a type of Tally's own is told by its parent, from the voucher types last read (tally_voucher_types, one row by its key)
-      voucherTypeParent: async (name) =>
-        (await this.prisma.tallyVoucherType.findUnique({ where: { companyId_nameKey: { companyId, nameKey: name.toLowerCase() } }, select: { parent: true } }))?.parent ?? null,
     };
   }
 
@@ -333,14 +336,14 @@ export class BringInService {
       const row = rows[0];
       if (!row) return;
       const ctx = await this.queue.context(this.prisma, conn, now, { stamp: true });
-      const keys = kind === 'SALES' ? await this.owners.salesKeys(conn.companyId, [docId], new Map([[docId, row.doc_no ?? null]])) : undefined;
+      const keys = await this.owners.ownerKeys(kind, conn.companyId, [row]);
       const base = this.owners.toSource(kind, row, keys?.get(docId));
       const src = { ...base, tallyMasterId: base.tallyMasterId ?? masterId, tallyBroughtInBy: base.tallyBroughtInBy ?? by };
       const docs = await this.owners.loadDocs(ctx.book, kind, [row]);
       const res = await withCompanyLock(this.prisma, conn.companyId, async (db: Db) => {
         await this.queue.refreshContext(db, ctx);
-        await this.queue.loadLatest(db, ctx, [refOf(kind, docId)]);
-        if (ctx.latest.has(refOf(kind, docId))) return;
+        await this.queue.loadLatest(db, ctx, [refOf(conn.companyId, kind, docId)]);
+        if (ctx.latest.has(refOf(conn.companyId, kind, docId))) return;
         await this.queue.createFor(db, ctx, src, 'CREATE', docs.get(docId) ?? null);
       }, { wait: true, timeoutMs: 30_000, lockTimeoutMs: 10_000 });
       if (!res.ran) this.logger.warn(`Brought-in ${kind} ${docId} not linked now: the queue was busy. The scan links it.`);

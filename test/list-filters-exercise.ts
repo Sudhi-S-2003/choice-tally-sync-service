@@ -18,7 +18,7 @@ async function main() {
   const difference = (n: number, foundAt: string, state = 'OPEN') => ({ id: `f${n}`, companyId: 'CTL', mode: 'SIMULATED', kind: 'DIRECT', state, foundAt, tally });
   await db.seed('tally_differences', [difference(1, '2026-11-12T06:00:00Z'), difference(2, '2026-11-13T18:20:00Z'), difference(3, '2026-11-13T06:00:00Z', 'RESOLVED')]); // f2 is 23:50 on the 13th in IST
   await db.seed('tally_nightly_runs', [1, 2, 3].map((n) => ({ id: `n${n}`, companyId: 'CTL', mode: 'SIMULATED', at: `2026-11-1${n}T20:00:00Z` }))); // 01:30 the next day in IST
-  const read = new ConsoleReadService(db.prisma as any, { active: async () => null, modeOf: () => 'SIMULATED' } as any, {} as any, { staffNames: async () => new Map() } as any, {} as any);
+  const read = new ConsoleReadService(db.prisma as any, { active: async () => null, modeOf: () => 'SIMULATED' } as any, {} as any, { staffNames: async () => new Map() } as any, {} as any, {} as any);
   const ids = (r: any) => r.items.map((i: any) => i.id);
   const dates = { from: '2026-11-11', to: '2026-11-12' };
 

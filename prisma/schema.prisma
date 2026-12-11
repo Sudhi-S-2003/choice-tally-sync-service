@@ -13,8 +13,8 @@ generator client {
 }
 
 enum TallyMode {
-  SIMULATED // The agent talks to the fake Tally (Stage 1), or no agent yet: never counts as posted
-  REAL // The agent talks to TallyPrime
+  SIMULATED // The connector talks to the fake Tally (Stage 1), or no connector yet: never counts as posted
+  REAL // The connector talks to TallyPrime
 }
 
 enum ConnectionStatus {
@@ -67,7 +67,7 @@ enum TallyJobState {
   WITHDRAWN // D-N10: the document was cancelled before its CREATE left; nothing was sent, and nothing will be
 }
 
-// The step a SENDING job is on with the agent
+// The step a SENDING job is on with the connector
 enum TallyStep {
   LOOKUP // Look up by ERP reference before sending again (outcome unknown)
   IMPORT // Send the voucher or master
@@ -123,6 +123,8 @@ enum TallyPullStream {
   NIGHT_LIST // Every voucher, voucher type by voucher type; the tile '' is the run itself
   MASTERS // Names, replaced by a run id
   TYPES // Voucher types and their number series
+  MASTER_CHANGES // (after, upTo] of Tally's master change counter, read type by type (0.2.0 step 5-5)
+  BALANCES // The weekly outstanding check: when it was last set going (0.2.0 step 5-5)
 }
 
 enum TallyPullState {
@@ -155,9 +157,13 @@ enum TallyReadKind {
   EXPORT_VOUCHERS_BY_MASTERIDS // { ids: 1..50 }: whole vouchers, one scan
   EXPORT_VOUCHER_TYPES // Voucher types, their parents and number series
   EXPORT_MASTERS // Ledger, group, stock item, unit and voucher type names
+  EXPORT_OPEN_BILLS // No parameters: every bill still open, customers' and suppliers' (0.2.0 step 4-4, the opening-bills read at cut-over)
+  EXPORT_MASTERS_ALTERED // { type: LEDGER, GROUP, STOCKITEM or UNIT, after, upTo }: the masters of one type changed in the window, light rows (0.2.0 step 5-5)
+  EXPORT_MASTER_BY_NAME // { type: LEDGER or GROUP, name }: one master by its name, the setup's check (0.2.0 step 5-5)
+  EXPORT_LEDGER_BALANCE // { name }: one ledger's opening and closing balance (0.2.0 step 5-5)
 }
 
-// Read requests in the order the agent takes them (agent protocol 3.6.4)
+// Read requests in the order the connector takes them (connector protocol 3.6.4)
 enum TallyReadPriority {
   LOOK_UP // Holds back new sends of its company until it is done
   PULL_ONE
@@ -171,12 +177,20 @@ enum TallyReadState {
   FAILED
 }
 
+// What a kind of read costs Tally (0.2.0 step 5-4, TALLY-NUMBERS-AND-IDS section 6): from its measured time, never less than HEAVY
+// for a kind whose cost grows with the books, and HEAVY while it has no timing at all
+enum TallyCostClass {
+  LIGHT
+  MEDIUM
+  HEAVY
+}
+
 model TallyConnection {
-  id               String           @id @default(uuid(7))
+  id               String           @id @default(uuid(7)) @db.Uuid
   companyId        String // CTL or FS
-  clientId         String? // auth-staff-service ExternalClient id (ext_...). Null: SIMULATED with no agent yet
+  clientId         String? @db.Uuid // auth-staff-service ExternalClient id (ext_...). Null: SIMULATED with no connector yet
   tallyCompanyName String // SVCURRENTCOMPANY exactly: CHOICE TRADE LINKS, FOOD SOLUTIONS
-  tallyCompanyGuid String? // Tally's own company id, when the agent can read it (confirmed in Stage 2)
+  tallyCompanyGuid String? // Tally's own company id, when the connector can read it (confirmed in Stage 2)
   mode             TallyMode        @default(SIMULATED)
   status           ConnectionStatus @default(ACTIVE)
   syncStart        DateTime         @db.Timestamptz(3) // Only documents with at >= this are queued
@@ -193,15 +207,15 @@ model TallyConnection {
   counterAt        DateTime?        @db.Timestamptz(3) // When the counters were last heard
   openAt           DateTime?        @db.Timestamptz(3) // The last hello that found this company open: with counterAt, since when Tally is silent. Never how fresh it is
   noCounterSince   DateTime?        @db.Timestamptz(3) // Tally, open, gives no change counter since then: nothing it changes can be read
-  counterSaidAt    DateTime?        @db.Timestamptz(3) // The agent's own time on them: a report that comes late is not taken for a counter that went back
+  counterSaidAt    DateTime?        @db.Timestamptz(3) // The connector's own time on them: a report that comes late is not taken for a counter that went back
   epochFloor       BigInt? // The counter first heard in this epoch: an older change is the same change as before the restore
-  processStartedAt DateTime?        @db.Timestamptz(3) // Tally's process start, as the agent's local watch reports it
-  watch            Json? // The agent's local watch (hello tally.watch): sizes and times only, never a log line
+  processStartedAt DateTime?        @db.Timestamptz(3) // Tally's process start, as the connector's local watch reports it
+  watch            Json? // The connector's local watch (hello tally.watch): sizes and times only, never a log line
   stopTimes        DateTime[]       @db.Timestamptz(3) // The last 5 times Tally stopped with one of this connection's requests in hand
   breakerAt        DateTime?        @db.Timestamptz(3) // Two stops in 30 minutes: nothing is leased and nothing read until a person resumes
   breakerReason    String?
   recheckSince     DateTime?        @db.Timestamptz(3) // Tally stopped, restarted or fell silent then: nothing is sent or moved until its history is checked
-  agentKinds       String[]         @default([]) // The request kinds the agent says it has on (hello tally.kinds); empty: it has not said
+  connectorKinds       String[]         @default([]) // The request kinds the connector says it has on (hello tally.kinds); empty: it has not said
   hiddenFrom       DateTime?        @db.Date // The period open in Tally does not show these dates: a look-up that finds nothing there proves nothing, so nothing dated in them is sent
   hiddenTo         DateTime?        @db.Date
   hiddenSince      DateTime?        @db.Timestamptz(3)
@@ -210,14 +224,39 @@ model TallyConnection {
   heldCode         String? // TALLY_WENT_BACK: nothing is sent until a person releases it
   heldAt           DateTime?        @db.Timestamptz(3)
   heldReason       String?
-  agentVersion     String?
-  agentProduct     String? // FAKE or TALLYPRIME, as the agent reports it
-  tallyVersion     String? // Tally's version; while Tally does not answer, or is slow, what the agent says of it (at most 50 characters)
+  connectorVersion     String?
+  connectorProduct     String? // FAKE or TALLYPRIME, as the connector reports it
+  tallyVersion     String? // Tally's real version only (at most 50 characters); null when the connector does not know it
+  tallyTrouble     String? // Why Tally does not answer as it should (hello tally.trouble, 0.2.0 3-2): NOT_RUNNING, NOT_ANSWERING or SLOW; null when it does
+  tallyTroubleText String?          @db.VarChar(100) // The connector's words for that trouble, shown on the console
+  reportFailing    Json? // A result the connector could not report (hello journal.reportFailing, 0.2.0 3-2): {jobId, step, tries, since, status, code}; null once reported
+  // The connector's state seen from the cloud (hello and counters, 0.2.0 3-3): its journal's entries not yet reported (0 or 1: one step
+  // at a time) and since when the oldest waits; its circuit toward Tally (CLOSED, OPEN: nothing sent but the probe, HALF_OPEN: slow start
+  // after Tally came back) and since when. Null until a connector of 0.2.0 3-3 has said them
+  journalPending   Int?
+  oldestPendingAt  DateTime?        @db.Timestamptz(3)
+  circuit          String?
+  circuitSince     DateTime?        @db.Timestamptz(3)
+  // This company's last turn at the connector (0.2.0 3-3, fair turns): of two companies with work, the one served longer ago goes first
+  turnAt           DateTime?        @db.Timestamptz(3)
   lastHelloAt      DateTime?        @db.Timestamptz(3)
   tallyReachable   Boolean          @default(false)
   companyOpen      Boolean          @default(false)
-  wrongCompany     Boolean          @default(false) // The agent found another company loaded in Tally; cleared by a hello that finds the paired one open
-  backup           Boolean          @default(false) // The agent reports Tally's backup in progress
+  wrongCompany     Boolean          @default(false) // The connector found another company loaded in Tally; cleared by a hello that finds the paired one open
+  backup           Boolean          @default(false) // The connector reports Tally's backup in progress
+  // 0.2.0 piece 12. The paired company's name holds with another GUID than the one learned: nothing is sent or read for it until a
+  // hello finds the learned GUID again, or a person pairs again naming the new one. The reason, for the console
+  guidRefused      String?
+  guidRefusedAt    DateTime?        @db.Timestamptz(3)
+  // The connector's process (its instance id, new at every start) whose hellos are taken, and its machine: a second live copy is refused
+  connectorInstance String?         @db.Uuid
+  connectorMachine String?
+  duplicateAt      DateTime?        @db.Timestamptz(3) // A second copy was last refused then (its machine beside), for the console
+  duplicateMachine String?
+  // The sync start never moves back before this: the sync start the connection was paired (or switched mode) with
+  syncStartFloor   DateTime?        @db.Timestamptz(3)
+  // The sync start before it was last moved back: a voucher dated before it, queued by that move, is looked up by its number first
+  numberFirstBefore DateTime?       @db.Timestamptz(3)
   lastSendAt       DateTime?        @db.Timestamptz(3)
   lastReadAt       DateTime?        @db.Timestamptz(3)
   createdBy        String
@@ -226,9 +265,11 @@ model TallyConnection {
   disabledBy       String?
   disabledAt       DateTime?        @db.Timestamptz(3)
 
-  // The migration adds: UNIQUE (companyId) WHERE status = 'ACTIVE'. Prisma cannot express a partial unique index
+  // The migration adds: UNIQUE (companyId) WHERE status = 'ACTIVE'; and (0.2.0 piece 12) UNIQUE (lower(tallyCompanyName)) and
+  // UNIQUE (tallyCompanyGuid) WHERE status = 'ACTIVE': two active connections never hold one Tally company. Prisma cannot express them
   @@index([clientId, status])
   @@index([companyId, status])
+  @@index([companyId, createdAt(sort: Desc), id(sort: Desc)]) // GET /tally/connections, newest first (0.2.0 step 2a-1)
   @@map("tally_connections")
 }
 
@@ -237,7 +278,8 @@ model TallyMapping {
   tallyCompany    String // Default for a new connection's tallyCompanyName
   // { salesInstitutional, salesRetail, salesLulu, creditNote, purchase, receipt, payment, contra, stockJournal }
   voucherTypes    Json
-  // { sales, purchaseLocal, purchaseInterstate, cgst, sgst, igst, roundOff }
+  // { sales, purchaseLocal, purchaseInterstate, cgst, sgst, igst, roundOff, creditNoteWithoutRef? }: the last (0.2.0 D2-52) is the ledger a
+  // credit note without reference is debited to; not set, the discount ledger
   ledgers         Json
   // { UPI, BANK, CARD, CHEQUE }: bank ids from v_tally_banks, null = not set (a job needing it waits for a person)
   tenderBanks     Json
@@ -264,7 +306,7 @@ model TallyMapping {
 }
 
 model TallyNameOverride {
-  id          String   @id @default(uuid(7))
+  id          String   @id @default(uuid(7)) @db.Uuid
   companyId   String
   // CUSTOMER, SUPPLIER, ITEM, WM_ITEM, BANK, HEAD: subjectId is the owner's id
   // LEDGER_NAME, ITEM_NAME: subjectId is the old name, for a rename Tally made (applies wherever that name is used)
@@ -273,7 +315,7 @@ model TallyNameOverride {
   subjectId   String
   tallyName   String
   source      String // FIXED (a person), RENAMED (Tally renamed it), RENAMED_UNCHECKED (a rename given before Tally's master list was read: checked at the next read), CREATED (this service created the master)
-  jobId       String? // The job that led to it
+  jobId       String? @db.Uuid // The job that led to it
   createdBy   String
   createdAt   DateTime @default(now()) @db.Timestamptz(3)
   updatedAt   DateTime @updatedAt @db.Timestamptz(3)
@@ -289,12 +331,102 @@ model TallyNameOverride {
 
 model TallyMasterBaseline {
   companyId  String
-  ref        String // LEDGER_CUSTOMER:<id>, LEDGER_SUPPLIER:<id>
+  ref        String // The master's ERP reference: choice-erp:<company>:LEDGER_CUSTOMER:<id>, ...:LEDGER_SUPPLIER:<id>
   key        String // The view's key when the baseline was taken
   recordedAt DateTime @default(now()) @db.Timestamptz(3)
 
   @@id([companyId, ref])
   @@map("tally_master_baselines")
+}
+
+// 0.2.0 step 3 (masters by GUID, TALLY-NUMBERS-AND-IDS section 5): a ledger or stock item of ours linked to Tally's master by its GUID.
+// Stored when a master's create or alteration is read back, or when a person links a same-named master (Retry). A same-named master
+// whose GUID is not linked to this ref is never taken over without a person (connector.service.ts onMasterLookup)
+model TallyMasterLink {
+  companyId String
+  mode      TallyMode
+  ref       String // The master's ERP reference: choice-erp:<company>:<KIND>:<id>
+  guid      String // Tally's GUID of the master
+  masterId  BigInt? // Tally's MasterID of it, as last read
+  name      String // Its name in Tally when last read
+  linkedBy  String // system: read back after our own create or alteration; else the person who chose to link it
+  linkedAt  DateTime @db.Timestamptz(3)
+
+  @@id([companyId, mode, ref])
+  @@unique([companyId, mode, guid]) // One Tally master is one master of ours
+  @@map("tally_master_links")
+}
+
+// 0.2.0 step 3 (TALLY-NUMBERS-AND-IDS section 6b): a hole in a number series Tally gives, found with no Tally read once the change pull
+// covered it: deleted in Tally, or dated outside what Tally has loaded. Recorded once, never looked up in Tally, alerted once
+model TallyNumberGap {
+  id          String    @id @default(uuid(7)) @db.Uuid
+  companyId   String
+  mode        TallyMode
+  epoch       Int
+  voucherType String
+  fy          Int // The financial year's first calendar year: 2026 for 1 Apr 2026 to 31 Mar 2027 (a series restarts each 1 April)
+  pattern     String // The number with its numeric part as #: CW-#/26-27, RCT-#, #
+  fromNo      BigInt // The first number missing
+  toNo        BigInt // The last number missing
+  foundAt     DateTime  @db.Timestamptz(3)
+  runId       String?   @db.Uuid // The nightly run that found it
+  padTo       Int? // A zero-filled series (Tally's "prefill with zero"): its numbers' digit count, as the number before the hole had it; null: not filled
+  // 0.2.0 step 4-4, "Look again" (section 6b): a person asks for the hole to be looked at again; it is re-audited, with no Tally read, once
+  // the change pull has moved past where it stood then (pull/number-gaps.ts reauditLookAgain, from requests.service.ts moveTo)
+  lookAgainAt     DateTime? @db.Timestamptz(3) // Asked then; null: never asked
+  lookAgainBy     String? // Who asked
+  lookAgainAfter  BigInt? // The change pull's position (CHANGES) when asked: re-audited after a move past it
+  lookedAgainAt   DateTime? @db.Timestamptz(3) // Re-audited then; null while the look waits (or never asked)
+  lookAgainResult String? // FILLED (every number of the hole now read from Tally), PARTLY_FILLED, STILL_MISSING
+  lookAgainFound  Int? // Numbers of the hole found by that look (at most LOOK_AT_MOST looked at)
+  filledAt        DateTime? @db.Timestamptz(3) // Closed: every number found. The nightly audit reopens it only when it finds the hole again
+
+  // The migration adds tally_number_gaps_look_again: (companyId, mode, epoch, lookAgainAfter) WHERE lookAgainAt IS NOT NULL AND lookedAgainAt IS
+  // NULL, the looks that wait (claimed a chunk at a time with FOR UPDATE SKIP LOCKED)
+  @@unique([companyId, mode, epoch, voucherType, fy, pattern, fromNo], map: "tally_number_gaps_hole_key")
+  @@index([companyId, mode, epoch, foundAt(sort: Desc), id(sort: Desc)], map: "tally_number_gaps_list") // GET /tally/number-gaps
+  @@map("tally_number_gaps")
+}
+
+// 0.2.0 step 4-4 (review 11.2; TALLY-NUMBERS-AND-IDS section 5): the opening-bills read at cut-over. One row per company, mode and Tally
+// history (epoch): asked again while it waits or after it is done, the same run answers; a failed read may be asked again (the same row)
+model TallyOpeningBillRun {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  companyId String
+  mode      TallyMode
+  epoch     Int
+  state     String // WAITING (for the connector's answer), DONE, FAILED
+  requestId String?   @db.Uuid // The read (EXPORT_OPEN_BILLS) of the latest ask; a failed read asked again gets a new one
+  askedBy   String // A person's id
+  askedAt   DateTime  @db.Timestamptz(3)
+  asks      Int       @default(1) // Reads asked: more than one only after a failure
+  rows      Int       @default(0) // Bills stored from the answer
+  skipped   Int       @default(0) // Entries of the answer that could not be read and were left out
+  released  Int       @default(0) // Jobs held BILL_NOT_IN_TALLY released (built again) once it was read
+  doneAt    DateTime? @db.Timestamptz(3) // DONE or FAILED then
+  error     String? // Why it failed
+
+  @@unique([companyId, mode, epoch])
+  @@index([requestId])
+  @@map("tally_opening_bill_runs")
+}
+
+// The bills Tally held open when the opening-bills read ran: a receipt or supplier payment set against one of them is no longer held as a bill
+// Tally may lack (queue.service.ts billTallyMayLack, by the primary key: exact ledger and bill name, as the voucher check compares)
+model TallyOpeningBill {
+  companyId String
+  mode      TallyMode
+  epoch     Int
+  ledger    String // The party ledger (the bill's PARENT)
+  name      String // The bill's name (Tally's NAME)
+  billDate  DateTime? @db.Date // BILLDATE, when Tally gave a date
+  closing   Decimal   @db.Decimal(18, 2) // CLOSINGBALANCE as Tally signs it (negative: debit)
+  runId     String    @db.Uuid // TallyOpeningBillRun
+  readAt    DateTime  @db.Timestamptz(3)
+
+  @@id([companyId, mode, epoch, ledger, name])
+  @@map("tally_opening_bills")
 }
 
 model TallyMasterName {
@@ -303,11 +435,13 @@ model TallyMasterName {
   name      String // Exactly as Tally holds it
   parent    String? // Group or stock group
   decimals  Int? // Units only
-  runId     String // The read it was last seen in: names of an older read are removed page by page when a newer one is whole
-  seenAt    DateTime @db.Timestamptz(3)
+  runId     String @db.Uuid // The read it was last seen in: names of an older read are removed page by page when a newer one is whole
+  seenAt    DateTime @db.Timestamptz(3) // A whole list removes only names seen before it was asked
+  guid      String? // Tally's own id of the master, when the read gave it: a rename seen by change number removes the old name (0.2.0 step 5-5)
 
   @@id([companyId, type, name])
   @@index([companyId, seenAt])
+  @@index([companyId, type, guid]) // The old name of a master renamed in Tally (0.2.0 step 5-5)
   @@map("tally_master_names")
 }
 
@@ -319,7 +453,8 @@ model TallyVoucherType {
   parent    String?
   series    Json // [{ name, method, preventDuplicates }]: the series' own values, never the type's top level
   unsafe    String? // Why a number the app sends could be changed or repeated here, in words for accounts
-  runId     String
+  active    Boolean  @default(true) // Tally's "Activate this voucher type" (ISACTIVE, 0.2.0 step 5-6): the app's vouchers wait while No (VOUCHER_TYPE_INACTIVE)
+  runId     String @db.Uuid
   seenAt    DateTime @db.Timestamptz(3)
 
   @@id([companyId, nameKey])
@@ -327,15 +462,15 @@ model TallyVoucherType {
 }
 
 model TallyJob {
-  id             String         @id @default(uuid(7))
+  id             String         @id @default(uuid(7)) @db.Uuid
   companyId      String
   mode           TallyMode // Copied from the connection when the job is made
   seq            BigInt         @unique @default(autoincrement()) // Order the jobs were made in
-  ref            String // <kind>:<document id>. Every job of one document shares it
+  ref            String // The ERP reference choice-erp:<company>:<KIND>:<document id> (D2-38): every job of one document shares it; a voucher's REMOTEID too
   kind           TallyJobKind
   action         TallyAction
   lane           TallyLane
-  docId          String
+  docId          String @db.Uuid
   docNo          String
   docDate        DateTime       @db.Date // Voucher date, Indian business date
   docAt          DateTime       @db.Timestamptz(3) // The view's at
@@ -357,8 +492,10 @@ model TallyJob {
   outcomeUnknown Boolean        @default(false) // The last reply was lost: look up before sending again
   stops          Int            @default(0) // Times Tally stopped while it worked on this job (fault F13)
   stopsSeen      Int            @default(0) // Of those, the ones a person has answered with Retry: above it, nothing is sent by itself
-  lostReplies    Int            @default(0) // Leases that ran out because the agent itself was gone: looked up twice, then a person
-  lookupBy       String? // While LOOKUP is in hand: NUMBER when it asks who holds the number (fault F3), else by our reference
+  lostReplies    Int            @default(0) // Leases that ran out because the connector itself was gone: looked up twice, then a person
+  lookupBy       String? // While LOOKUP is in hand: NUMBER when it asks who holds the number (fault F3), NUMBER_FIRST for numberFirst, else by our reference
+  numberFirst    Boolean        @default(false) // 0.2.0 piece 12: a CREATE queued by moving the sync start back, or dated before the sync start and queued by a later change, is looked up by its number first (a voucher typed in Tally has no REMOTEID)
+  cancelSentAt   DateTime?      @db.Timestamptz(3) // 0.2.0 piece 12a (F-c): when this CANCEL's import was handed out. A cancellation is final per REMOTEID once confirmed or sent: no ALTER or CREATE goes for it after. Cleared only when Tally cleanly refused it
   errorCode      String? // TallyErrorCode
   errorText      String?
   problem        Json? // { kind, id, name }: what needs a Tally name, for Fix mapping
@@ -370,6 +507,9 @@ model TallyJob {
   movedTries       Int            @default(0) // Times it had moved, so the step came back unsent and was looked up again
   witness          Json? // What the attempt in hand asks for beside the voucher, to see whether the open period shows its date: { attemptId, date, ids, before, after }
   tallyGuid      String?
+  tallyNumber    String? // 0.2.0 step 3: the number Tally gave a voucher CREATE, stored by its read-back (voucher.numbered)
+  numberedAt     DateTime?      @db.Timestamptz(3) // When that number was stored and voucher.numbered published (once, compare-and-set)
+  billName       String? // 0.2.0 step 4-1: the bill this voucher opens in Tally as it was built (a sale or credit note: the doc id while Tally has not numbered it, then Tally's number); what a receipt, note or refund set against it is named by
   overTally      Json? // A re-send a person asked for: the version in Tally they chose to replace (ParsedVoucher)
   resolvedNote   String? // Closed by a person with this note: the app still holds the document
   masterCheck    Json? // A master's compared fields (domain/masters.ts MasterCheck): what was held when it went to a person, and what they chose
@@ -379,7 +519,7 @@ model TallyJob {
   step           TallyStep? // While SENDING
   sendNow        Boolean        @default(false) // A person pressed Send next: ignores backoff and pause
   leasedBy       String? // clientId holding the lease
-  attemptId      String? // The agent's current attempt
+  attemptId      String? @db.Uuid // The connector's current attempt
   leasedAt       DateTime?      @db.Timestamptz(3)
   leaseExpiresAt DateTime?      @db.Timestamptz(3)
   createdAt      DateTime       @default(now()) @db.Timestamptz(3)
@@ -388,11 +528,17 @@ model TallyJob {
   notCheckedSince DateTime?     @db.Timestamptz(3) // Confirmed just before Tally stopped, and its read-back after the stop could not be made: shown as not checked again until Tally shows it
   writeBack      String? // LEDGER_CUSTOMER ALTER only: PENDING until customer-receivables has been told the group Tally holds, then DONE
   writeBackNote  String? // Why the write-back waits, or what customer-receivables answered, in plain words
+  outcomeState   String? // 0.2.0 piece 13a: a voucher CANCEL or ALTER whose outcome was published on tally-sync-events: CONFIRMED or REFUSED (null: none yet)
+  outcomeAt      DateTime?      @db.Timestamptz(3) // When that outcome was published
 
   attemptsLog TallyAttempt[]
 
-  // The migration adds: UNIQUE (leasedBy) WHERE state = 'SENDING', so one agent holds one job across both companies; and small
-  // partial indexes for the few rows a step looks for: sent next, stopped on, not built yet, open in a series, closed with a note, not checked again, waiting for a job
+  // The migration adds: UNIQUE (leasedBy) WHERE state = 'SENDING', so one connector holds one job across both companies; and small
+  // partial indexes for the few rows a step looks for: sent next, stopped on, not built yet, open in a series, closed with a note, not checked again, waiting for a job,
+  // an outcome due (tally_jobs_outcome_due, 0.2.0 piece 13a: a voucher CANCEL or ALTER confirmed or refused and not yet published), a number not told yet (tally_jobs_number_to_tell), the job
+  // that met Tally away (tally_jobs_away, 0.2.0 3-3: the circuit breaker), the documents waiting for a Tally number (tally_jobs_numbers_waiting)
+  // and the unnumbered creates still to go by voucher type, date and sequence (tally_jobs_date_order, 0.2.0 step 4-1: date order),
+  // and the receipts and payments held for a bill Tally may lack (tally_jobs_bill_not_in_tally, 0.2.0 step 4-4: released after the opening-bills read)
   @@index([companyId, mode, ref, seq(sort: Desc)]) // Latest job per document
   @@index([companyId, mode, state, lane, seq, id]) // Next job, console queue, refreshHolds pages, GET /tally/jobs by state and lane
   @@index([companyId, mode, seq]) // GET /tally/jobs newest first (read backwards, the whole key)
@@ -401,11 +547,13 @@ model TallyJob {
   @@index([companyId, mode, createdAt]) // The console's average delay over the last 30 days
   @@index([companyId, mode, seriesKey, seriesFy, seriesNo]) // Series order
   @@index([companyId, mode, docDate, seq]) // XML by date range, the day totals
+  @@index([companyId, mode, state, docDate, seq]) // GET /tally/jobs by state inside document dates, one range a state (0.2.0 step 5-17)
   @@index([companyId, mode, tallyEpoch, tallyMasterId]) // Read: which job a Tally voucher belongs to
   @@index([companyId, mode, remoteId]) // Whether a reference is ours
   @@index([companyId, mode, syncedAt]) // Confirmed in the 10 minutes before a restart (P4 4.4)
   @@index([state, leaseExpiresAt]) // Expired leases
-  @@index([writeBack]) // Write-backs still to make
+  // Write-backs still to make: the partial tally_jobs_write_back_pending_idx (seq) WHERE "writeBack" = 'PENDING', in the migration's
+  // hand-kept part (0.2.0 step 5-17; Prisma 5 cannot declare a partial index)
   @@index([docNo(ops: raw("gin_trgm_ops"))], type: Gin, map: "tally_jobs_doc_no_trgm") // Search
   @@index([party(ops: raw("gin_trgm_ops"))], type: Gin, map: "tally_jobs_party_trgm")
   @@index([ref(ops: raw("gin_trgm_ops"))], type: Gin, map: "tally_jobs_ref_trgm") // Search by ERP reference (the ref holds the document id)
@@ -413,18 +561,18 @@ model TallyJob {
 }
 
 model TallyAttempt {
-  id        String     @id @default(uuid(7))
-  jobId     String
+  id        String     @id @default(uuid(7)) @db.Uuid
+  jobId     String @db.Uuid
   job       TallyJob   @relation(fields: [jobId], references: [id], onDelete: Cascade)
   at        DateTime   @default(now()) @db.Timestamptz(3)
   // CREATED, ALTERED, CANCELLED, FOUND_ALREADY, RETRY, REJECTED, NOT_SENT, PERSON, BROUGHT_IN, READ_BACK, WITHDRAWN
   outcome   String
   code      String? // TallyErrorCode
   text      String // Plain words. Never a voucher body, never an unmasked bank name
-  by        String? // A person's id; null for the service or the agent
+  by        String? // A person's id; null for the service or the connector
   step      TallyStep?
-  attemptId String?
-  clientId  String?
+  attemptId String? @db.Uuid
+  clientId  String? @db.Uuid
   ms        Int? // How long Tally took
 
   @@index([jobId, at])
@@ -432,7 +580,7 @@ model TallyAttempt {
 }
 
 model TallyVoucherLink {
-  id          String            @id @default(uuid(7))
+  id          String            @id @default(uuid(7)) @db.Uuid
   companyId   String
   mode        TallyMode
   epoch       Int               @default(0)
@@ -454,25 +602,29 @@ model TallyVoucherLink {
   cancelled   Boolean           @default(false)
   deleted     Boolean           @default(false) // Missing from a whole night list
   lastReadAt  DateTime          @db.Timestamptz(3)
+  readBackAlterId BigInt? // 0.2.0 piece 12a (F-e): the ALTERID at our last read-back of it (or its bring-in, or a person's accept, resolve or re-send). An ALTER or CANCEL goes only while Tally's is still this; null: a person first
 
   // The migration adds: UNIQUE (companyId, mode, epoch, remoteId) WHERE "remoteId" IS NOT NULL AND NOT deleted (a voucher sent
   // again after a deletion in Tally has the same reference and a new master id), and (companyId, mode, date) WHERE mark =
-  // 'POST_DATED' (whose date has come)
+  // 'POST_DATED' (whose date has come), and tally_voucher_links_type_latest (0.2.0 step 4-1, v_tally_numbering: companyId, mode, epoch,
+  // lower(voucherType), date DESC, masterId DESC WHERE NOT deleted AND number IS NOT NULL), and tally_voucher_links_type_number (0.2.0 step 4-4,
+  // a number gap looked at again, and who had a number before: companyId, mode, epoch, voucherType, number WHERE number IS NOT NULL)
   @@unique([companyId, mode, epoch, masterId])
   @@index([companyId, mode, ref]) // The link of one of our documents
   @@index([companyId, mode, remoteId]) // Any epoch: after a restore the voucher is matched again by its reference
   @@index([companyId, mode, epoch, date, id]) // The day totals: one day of Tally's side
   @@index([companyId, mode, epoch, alterId]) // The vouchers of the highest change numbers: whether Tally went back
+  @@index([parsed(ops: JsonbPathOps)], type: Gin) // 0.2.0 piece 13a (F-d): a voucher set against a bill, by JSON containment (parsed @> ...)
   @@map("tally_voucher_links")
 }
 
 model TallyDifference {
-  id            String               @id @default(uuid(7))
+  id            String               @id @default(uuid(7)) @db.Uuid
   companyId     String
   mode          TallyMode
   kind          TallyDifferenceKind
   state         TallyDifferenceState @default(OPEN)
-  voucherLinkId String // The Tally voucher
+  voucherLinkId String @db.Uuid // The Tally voucher
   jobRef        String? // Null for a direct entry
   docNo         String?
   voucherType   String
@@ -485,7 +637,7 @@ model TallyDifference {
   cause         String? // STATUTORY: an IRN or e-way bill number differs (serious); null: the content alone
   statutory     Json? // The IRN and e-way bill fields that differ: { field, label, app, tally, carried }[]
   agreed        Json? // What the app and Tally last agreed on, when Tally's version was compared before an alteration (P4 4.5)
-  waitingJobId  String? // The app's change that waits for this difference (held CHANGED_IN_TALLY)
+  waitingJobId  String? @db.Uuid // The app's change that waits for this difference (held CHANGED_IN_TALLY)
   refusedReason String? // Stage 3: why bringing it in was refused
   // The migration adds: (companyId, mode, foundAt, id) WHERE cause IS NOT NULL (the list of the statutory ones)
   // Stage 3: { kind, steps: [{ step, owner, path, body, undoPath?, main?, refFrom? }], done: [{ step, docId, docNo, at }],
@@ -507,7 +659,7 @@ model TallyDifference {
 }
 
 model TallyNightlyRun {
-  id             String    @id @default(uuid(7))
+  id             String    @id @default(uuid(7)) @db.Uuid
   companyId      String
   mode           TallyMode
   state          String // WAITING_FOR_TALLY, DONE, FAILED
@@ -545,7 +697,7 @@ model TallyScanState {
   sweepFrom        DateTime?     @db.Timestamptz(3) // The sync start that sweep reads from: a different one starts it again
   sweepKind        TallyJobKind? // The view the sweep is in; null with sweepDoneAt set: finished
   sweepAfterAt     DateTime?     @db.Timestamptz(3) // Last row done in that view: (at, id) for documents, id alone for masters
-  sweepAfterId     String?
+  sweepAfterId     String? @db.Uuid
   sweepDoneAt      DateTime?     @db.Timestamptz(3)
   sweepNow         Boolean       @default(false) // A sweep the sync start moving back asked for, not finished yet: the next round runs it
   scheduledDoneDay String? // Indian date of the last 02:30 sweep that finished: the nightly check follows it once a day
@@ -554,6 +706,20 @@ model TallyScanState {
 
   @@id([companyId, mode])
   @@map("tally_scan_states")
+}
+
+// 0.2.0 piece 12: one row per company and Tally system alert (choice.system.tally_*): whether it is raised now. The alert check
+// claims a row with FOR UPDATE SKIP LOCKED, looks at the condition and, only when it changed, writes the event through the outbox in
+// the same transaction, so 4 or 8 copies raise and clear each alert once (background-jobs.md)
+model TallyAlertState {
+  companyId String
+  alert     String // The event type, choice.system.tally_*
+  seenSince DateTime? @db.Timestamptz(3) // The condition has held since then (not yet long enough, or raised)
+  raisedAt  DateTime? @db.Timestamptz(3) // Raised then; null: not raised
+  updatedAt DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@id([companyId, alert])
+  @@map("tally_alert_states")
 }
 
 model SeriesExpected {
@@ -570,7 +736,7 @@ model SeriesExpected {
 }
 
 model TallyReadRequest {
-  id        String            @id @default(uuid(7))
+  id        String            @id @default(uuid(7)) @db.Uuid
   companyId String
   mode      TallyMode
   epoch     Int               @default(0)
@@ -579,15 +745,15 @@ model TallyReadRequest {
   reason    String // CHANGES, NIGHTLY, MASTERS, TYPES, BODY, RECHECK (params.check: the ones asked about, the other ids show the period), HISTORY (params then also hold what was known)
   priority  TallyReadPriority @default(HEAVY)
   inBudget  Boolean           @default(false) // A heavy read the service let through in office hours (P4 3.4)
-  runId     String? // Nightly run it belongs to
-  cursorId  String? // The pull cursor that asked for it
+  runId     String? @db.Uuid // Nightly run it belongs to
+  cursorId  String? @db.Uuid // The pull cursor that asked for it
   state     TallyReadState    @default(PENDING)
   leasedBy  String?
   leasedAt  DateTime?         @db.Timestamptz(3)
-  exportId  String? // New on every lease: each upload part names it, so parts of two runs never mix
+  exportId  String? @db.Uuid // New on every lease: each upload part names it, so parts of two runs never mix
   parts     Int? // Known from the last part (last: true)
   ms        Int? // Tally's own time for the export
-  attempts  Int               @default(0) // Exports the agent could not make
+  attempts  Int               @default(0) // Exports the connector could not make
   failures  Int               @default(0) // Times its answer could not be worked here: after some, a person's
   notBefore DateTime?         @db.Timestamptz(3) // Given back because Tally was away: not handed out again before this
   doneAt    DateTime?         @db.Timestamptz(3)
@@ -596,21 +762,45 @@ model TallyReadRequest {
   createdAt DateTime          @default(now()) @db.Timestamptz(3)
   uploads   TallyUpload[]
 
-  @@index([companyId, state, priority, createdAt, id]) // The agent's next reads; what waits
+  @@index([companyId, state, priority, createdAt, id]) // The connector's next reads; what waits
   @@index([runId])
   @@index([state, createdAt]) // Finished and not read yet
   @@index([createdAt]) // Old requests removed
   @@map("tally_read_requests")
 }
 
+// The read templates (0.2.0 step 5-4): one row per kind of read and mode, the same for both companies (one Tally engine serves
+// them). Written only by single statements (pull/read-templates.ts), so two pods recording at once never lose a timing
+model TallyReadTemplate {
+  mode             TallyMode
+  kind             TallyReadKind
+  growsWithBooks   Boolean        @default(false) // The connector's HEAVY_KINDS: heavy whatever it measured
+  costClass        TallyCostClass @default(HEAVY)
+  samples          Int[]          @default([]) // The last 20 times, oldest first; p95Ms is worked out of them in SQL
+  lastMs           Int?
+  lastAt           DateTime?      @db.Timestamptz(3)
+  p95Ms            Int? // Null: no timing at all, so HEAVY, and not handed out in office hours
+  runs             Int            @default(0)
+  suspect          Boolean        @default(false) // A read of this kind timed out or stopped Tally: none is handed out until a person turns it back on
+  suspectAt        DateTime?      @db.Timestamptz(3)
+  suspectReason    String?
+  suspectRequestId String?        @db.Uuid
+  releasedBy       String? // Who turned it back on last (an actor id: text); the note is in the audit
+  releasedAt       DateTime?      @db.Timestamptz(3)
+  updatedAt        DateTime       @updatedAt @db.Timestamptz(3)
+
+  @@id([mode, kind])
+  @@map("tally_read_templates")
+}
+
 model TallyUpload {
-  id         String           @id @default(uuid(7))
-  requestId  String
+  id         String           @id @default(uuid(7)) @db.Uuid
+  requestId  String @db.Uuid
   request    TallyReadRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
   companyId  String
   part       Int
   parts      Int
-  exportId   String? // The lease's export id the part was sent under
+  exportId   String? @db.Uuid // The lease's export id the part was sent under
   bytes      Int
   sha256     String
   body       String? // Tally's XML as sent. Cleared once parsed
@@ -624,7 +814,7 @@ model TallyUpload {
 
 // One row per stream (and, for the night list, per tile): how far it got, in the same transaction as the rows it covers
 model TallyPullCursor {
-  id            String          @id @default(uuid(7))
+  id            String          @id @default(uuid(7)) @db.Uuid
   companyId     String
   mode          TallyMode
   epoch         Int
@@ -634,8 +824,8 @@ model TallyPullCursor {
   position      BigInt          @default(0) // CHANGES: every change up to it is read; NIGHT_LIST: unused
   page          BigInt          @default(0) // The last master id compared in this read's rows (or the last link, while MISSING)
   upper         BigInt? // CHANGES: where the read asked for ends
-  runId         String? // What tally_listing_rows calls this read: the request, or the nightly run
-  rows          Int             @default(0) // Rows the last read held: a type over 10,000 goes month by month
+  runId         String? @db.Uuid // What tally_listing_rows calls this read: the request, or the nightly run
+  rows          Int             @default(0) // Rows the last read held: a type over TILE_ROWS goes month by month
   skipped       Int             @default(0) // Rows of it that could not be read
   lastMs        Int? // How long Tally took for the last read
   lastAt        DateTime?       @db.Timestamptz(3) // When it was last asked
@@ -659,12 +849,12 @@ model TallyPullCursor {
 
 // The stage: light rows as Tally listed them, until they are compared
 model TallyListingRow {
-  runId       String
+  runId       String @db.Uuid
   masterId    BigInt
   companyId   String
   mode        TallyMode
   epoch       Int
-  requestId   String
+  requestId   String @db.Uuid
   alterId     BigInt
   guid        String?
   remoteId    String? // The REMOTEGUID element, whoever's it is
@@ -691,9 +881,9 @@ model TallyWantedBody {
   epoch     Int
   masterId  BigInt
   alterId   BigInt // The change it was wanted for: an older body does not settle it
-  requestId String? // The read asked for it
+  requestId String? @db.Uuid // The read asked for it
   reason    String // CHANGES, NIGHTLY, RESTORE, POST_DATED
-  runId     String?
+  runId     String? @db.Uuid
   createdAt DateTime  @default(now()) @db.Timestamptz(3)
 
   @@id([companyId, mode, epoch, masterId])
@@ -710,6 +900,45 @@ model TallyOwnChange {
 
   @@id([companyId, mode, epoch, alterId])
   @@map("tally_own_changes")
+}
+
+// The master counter's change numbers this service accounts for (0.2.0 step 5-5): our own ledger and item pushes, read back, so they set
+// off no read. Apart from tally_own_changes: Tally counts masters and vouchers on two counters
+model TallyOwnMasterChange {
+  companyId String
+  mode      TallyMode
+  epoch     Int
+  alterId   BigInt
+
+  @@id([companyId, mode, epoch, alterId])
+  @@map("tally_own_master_changes")
+}
+
+// One ledger's balance as Tally holds it (0.2.0 step 5-5): read one at a time, on a person's ask or by the weekly outstanding check, off
+// hours in small chunks; never every ledger at once. For a customer or supplier the app's own balance, in Tally's sign, beside it
+model TallyLedgerBalance {
+  companyId String
+  mode      TallyMode
+  ledger    String // The ledger's name in Tally, as the app sends it
+  kind      String? // CUSTOMER or SUPPLIER (the weekly check), or null (asked by a person for another ledger)
+  subjectId String?   @db.Uuid // The customer or supplier
+  found     Boolean? // Null: not read yet. False: Tally has no ledger of that name
+  guid      String?
+  parent    String?
+  opening   Decimal?  @db.Decimal(16, 2) // Tally's sign: debit negative
+  closing   Decimal?  @db.Decimal(16, 2)
+  app       Decimal?  @db.Decimal(16, 2) // The app's balance in Tally's sign (a customer's outstanding as a debit), when it is a customer or supplier
+  differs   Boolean   @default(false) // Closing and the app's balance are more than a paisa apart
+  dueAt     DateTime? @db.Timestamptz(3) // The weekly check wants it read; cleared when its read is asked
+  askedAt   DateTime? @db.Timestamptz(3)
+  readAt    DateTime? @db.Timestamptz(3)
+  requestId String?   @db.Uuid // Its latest read
+  updatedAt DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@id([companyId, mode, ledger])
+  @@index([companyId, mode, dueAt, ledger]) // The weekly check's next chunk
+  @@index([companyId, mode, differs, ledger]) // The list, filtered to those that differ
+  @@map("tally_ledger_balances")
 }
 
 // What each day holds, app and Tally, per voucher type, ledger and stock item. A changed job or link marks its day dirty in the
@@ -738,11 +967,11 @@ model TallyDayTotal {
 // What an entry made only in Tally, or an edit made there, does to a party, item, bank or cash ledger before anyone has settled
 // it. Written with its difference and removed with it. v_tally_pending_effects shows it to the owners
 model TallyPendingEffect {
-  id            String          @id @default(uuid(7))
+  id            String          @id @default(uuid(7)) @db.Uuid
   companyId     String
   mode          TallyMode
-  differenceId  String
-  voucherLinkId String
+  differenceId  String @db.Uuid
+  voucherLinkId String @db.Uuid
   kind          TallyEffectKind
   key           String // The ledger's or stock item's name in Tally
   amount        Decimal?        @db.Decimal(18, 2) // Debit positive
@@ -759,7 +988,7 @@ model TallyPendingEffect {
 
 // Every person's step, read by analytics through v_activity_tally. Never a cost, never a voucher body
 model TallyAuditLog {
-  id        String   @id @default(uuid(7))
+  id        String   @id @default(uuid(7)) @db.Uuid
   companyId String
   action    String // See section 4
   actorId   String
@@ -776,7 +1005,7 @@ model TallyAuditLog {
 
 /// Events saved in the same transaction as the change they announce. OutboxRelayService publishes them.
 model OutboxEvent {
-  id            String    @id @default(uuid(7))
+  id            String    @id @default(uuid(7)) @db.Uuid
   seq           BigInt    @unique @default(autoincrement())
   topic         String
   key           String
@@ -790,6 +1019,49 @@ model OutboxEvent {
   createdAt     DateTime  @default(now()) @db.Timestamptz(3)
 
   @@index([publishedAt, nextAttemptAt])
-  @@index([topic, key, seq])
+  // The claim's "oldest unpublished event of this topic and key" check uses a partial index on (topic, key, seq) WHERE
+  // "publishedAt" IS NULL, and the claim's own order one on (seq), created in the init migration's hand-kept part (0.2.0 step
+  // 5-17, as receivables): Prisma 5 cannot declare them, so edit their DROP INDEX out of any migration `prisma migrate dev` generates.
   @@map("outbox_events")
+}
+
+// Kafka messages a consumer could not handle (0.2.0 part 4 F8, part 5 N1): parked with what is needed to look at them and
+// replay them, so one bad message never stops its stream. Written by infrastructure/messaging/parked-events.ts, once per
+// offset of a consumer group; read, replayed and dismissed through /<prefix>/failed-events. The row is its own trail.
+enum FailedEventKind {
+  REFUSED // a business refusal (4xx): the same on every try
+  INVALID // not JSON, or a company that is not ours
+  FAILED  // still failing after its tries, or an outage longer than the wait
+}
+
+enum FailedEventStatus {
+  PARKED
+  REPLAYED
+  DISMISSED
+}
+
+model FailedEvent {
+  id         String            @id @db.Uuid
+  groupId    String
+  topic      String
+  partition  Int
+  kafkaOffset String // Kafka's offset, a 64-bit number, as text
+  key        String?
+  headers    Json              @default("{}")
+  payload    String? // The message as it came (not parsed: it may not be JSON)
+  kind       FailedEventKind
+  errorCode  String?
+  error      String
+  attempts   Int               @default(0)
+  status     FailedEventStatus @default(PARKED)
+  parkedAt   DateTime          @default(now()) @db.Timestamptz(3)
+  resolvedAt DateTime?         @db.Timestamptz(3)
+  resolvedBy String? // Who replayed or dismissed it (an actor id: text)
+  note       String? // The dismissal's reason, or a note on the replay
+  updatedAt  DateTime          @default(now()) @db.Timestamptz(3)
+
+  @@unique([groupId, topic, partition, kafkaOffset]) // Parked once, however often the message comes again
+  @@index([status, parkedAt(sort: Desc), id(sort: Desc)]) // The list: one status, newest first, by cursor
+  @@index([groupId, topic, status]) // The "events failing" alert: is anything of this group and topic still parked (piece 11)
+  @@map("failed_events")
 }

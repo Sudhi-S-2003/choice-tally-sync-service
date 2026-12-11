@@ -1,6 +1,6 @@
 {
   "name": "@choice-erp/tally-sync-service",
-  "version": "0.0.1",
+  "version": "0.2.0",
   "private": true,
   "scripts": {
     "build": "nest build",
@@ -17,11 +17,15 @@
     "test:uuidv7": "ts-node test/uuidv7-check.ts",
     "test:dates": "ts-node test/dates-exercise.ts",
     "test:bounded-reads": "ts-node test/bounded-reads.ts",
-    "test:exercise": "npm run test:uuidv7 && npm run test:dates && npm run test:bounded-reads && ts-node test/exercise.ts",
+    "test": "npm run test:exercise",
+    "test:uuid-casts": "ts-node test/uuid-casts.ts",
+    "test:parked-events": "ts-node test/parked-events.ts",
+    "test:exercise": "npm run test:parked-events && npm run test:uuid-casts && npm run test:uuidv7 && npm run test:dates && npm run test:bounded-reads && ts-node test/exercise.ts && npm run test:metrics",
+    "test:metrics": "ts-node test/metrics-exercise.ts",
     "test:sync-db": "ts-node test/sync-db.ts",
     "test:owner-views": "ts-node test/owner-views.ts",
-    "test:real-agent": "ts-node test/real-agent.ts",
-    "test:sync-volume": "ts-node test/sync-volume.ts",
+    "test:real-connector": "ts-node test/real-connector.ts",
+    "test:index-plans-db": "ts-node test/index-plans-db.ts",
     "test:sync-memory": "node test/run-memory.js",
     "test:zones": "node test/run-zones.js"
   },
@@ -52,13 +56,11 @@
   "devDependencies": {
     "@nestjs/cli": "^10.4.0",
     "@nestjs/schematics": "^10.1.4",
-    "@nestjs/testing": "^10.4.0",
     "@types/jsonwebtoken": "^9.0.6",
     "@types/node": "^22.5.0",
     "@types/pg": "^8.11.10",
     "pino-pretty": "^13.2.0",
     "prisma": "^5.19.0",
-    "source-map-support": "^0.5.21",
     "ts-node": "^10.9.2",
     "typescript": "^5.5.4"
   }

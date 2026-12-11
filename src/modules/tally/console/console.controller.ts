@@ -11,15 +11,19 @@ import { PermissionsGuard } from '../../../common/guards/permissions.guard';
 import { SafeIdPipe } from '../../../common/pipes/safe-id.pipe';
 import { BringInService } from '../bring-in/bring-in.service';
 import { ConnectionsAdminService } from '../connections/connections-admin.service';
+import { SetupService } from '../connections/setup.service';
 import { ConsoleActionsService } from './console-actions.service';
 import { ConsoleReadService } from './console-read.service';
 import { DifferencesService } from './differences.service';
 import {
   ChipsQueryDto, ConnectionModeDto, CreateConnectionDto, CursorListDto, DatedListDto, DifferencesListQueryDto, FixDto, JobsListQueryDto, MappingEditDto, NameFixDto, NameFixesListQueryDto, NoteDto, PauseDto, SeenDto, SettleDto, SearchQueryDto,
-  SeriesExpectedDto, SyncStartDto, TenderBankDto, XmlQueryDto,
+  SeriesExpectedDto, SetupCheckDto, SetupQueryDto, SyncStartDto, LedgerBalanceDto, LedgerBalancesQueryDto, SyncStartPreviewQueryDto, TenderBankDto, XmlQueryDto,
 } from './dto/console.dto';
 import { NameFixesService } from './name-fixes.service';
 import { NightlyService } from './nightly.service';
+import { NumberGapsService } from './number-gaps.service';
+import { OpeningBillsService } from './opening-bills.service';
+import { LedgerBalancesService } from '../reads/ledger-balances.service';
 
 /**
  * Every /tally/* route (api-specification.md). User tokens only, as every service: an external app token cannot pass
@@ -36,8 +40,12 @@ export class TallyConsoleController {
     private readonly differences: DifferencesService,
     private readonly nightly: NightlyService,
     private readonly connections: ConnectionsAdminService,
+    private readonly setup: SetupService,
     private readonly bringIns: BringInService,
     private readonly nameFixes: NameFixesService,
+    private readonly numberGapsList: NumberGapsService,
+    private readonly openingBillsRead: OpeningBillsService,
+    private readonly ledgerBalances: LedgerBalancesService,
   ) {}
 
   @Get('chips')
@@ -95,6 +103,52 @@ export class TallyConsoleController {
     return this.read.listNightly(companyId, q);
   }
 
+  @Get('number-gaps')
+  @RequirePermissions(PERMISSIONS.TALLY_VIEW)
+  @ApiOperation({ summary: 'Number gaps the nightly check found in Tally, newest first, with where each "Look again" stands; keyset pages (cursor)' })
+  numberGaps(@CompanyId() companyId: string, @Query() q: CursorListDto) {
+    return this.numberGapsList.list(companyId, q);
+  }
+
+  @Post('number-gaps/:id/look-again')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Look at a number gap again once the next change read from Tally covers it, no Tally read of its own (audited); asking again while it waits changes nothing' })
+  lookAgain(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string) {
+    return this.numberGapsList.lookAgain(companyId, user, id);
+  }
+
+  @Get('opening-bills')
+  @RequirePermissions(PERMISSIONS.TALLY_VIEW)
+  @ApiOperation({ summary: 'The opening-bills read at cut-over for this Tally history: asked, waiting, done or failed, with counts' })
+  openingBills(@CompanyId() companyId: string) {
+    return this.openingBillsRead.view(companyId);
+  }
+
+  @Post('opening-bills/read')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Ask for Tally’s open bills once at cut-over, read after office hours (audited); asking again answers the same read' })
+  readOpeningBills(@CompanyId() companyId: string, @CurrentUser() user: RequestUser) {
+    return this.openingBillsRead.ask(companyId, user);
+  }
+
+  /** One ledger's balance as Tally holds it, read one at a time (0.2.0 step 5-5): by a person, and by the weekly outstanding check off hours. */
+  @Get('ledger-balances')
+  @RequirePermissions(PERMISSIONS.TALLY_VIEW)
+  @ApiOperation({ summary: 'Ledger balances read from Tally one ledger at a time, beside the app’s for customers and suppliers; keyset pages (cursor), differs, search' })
+  ledgerBalancesList(@CompanyId() companyId: string, @Query() q: LedgerBalancesQueryDto) {
+    return this.ledgerBalances.list(companyId, q);
+  }
+
+  @Post('ledger-balances')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Read one ledger’s balance from Tally (read only, about 25 ms; audited); asking again while it waits changes nothing' })
+  ledgerBalanceAsk(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Body() body: LedgerBalanceDto) {
+    return this.ledgerBalances.ask(companyId, user, body.ledger);
+  }
+
   @Get('series')
   @RequirePermissions(PERMISSIONS.TALLY_VIEW)
   @ApiOperation({ summary: 'Each series’ expected next number, by series and year; keyset pages (cursor)' })
@@ -119,9 +173,24 @@ export class TallyConsoleController {
   @Post('pull/:id/resume')
   @HttpCode(200)
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
-  @ApiOperation({ summary: 'Go on with a read that stopped after it failed' })
-  resumePull(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string) {
-    return this.connections.resumePull(companyId, user, id);
+  @ApiOperation({ summary: 'Go on with a read that stopped after it failed, with a reason (audited)' })
+  resumePull(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() body: NoteDto) {
+    return this.connections.resumePull(companyId, user, id, body.note);
+  }
+
+  @Get('read-templates')
+  @RequirePermissions(PERMISSIONS.TALLY_VIEW)
+  @ApiOperation({ summary: 'Each kind of read sent to Tally: its cost class, last and p95 time, and whether it is suspect (one small list, no paging)' })
+  readTemplates(@CompanyId() companyId: string) {
+    return this.read.listReadTemplates(companyId);
+  }
+
+  @Post('read-templates/:kind/release')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Turn a suspect kind of read back on, with a note (audited)' })
+  releaseReadTemplate(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('kind') kind: string, @Body() body: NoteDto) {
+    return this.connections.releaseReadTemplate(companyId, user, kind, body.note);
   }
 
   @Get('name-fixes')
@@ -188,15 +257,15 @@ export class TallyConsoleController {
   @Post('pause')
   @HttpCode(200)
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
-  @ApiOperation({ summary: 'Pause or resume sending; reading goes on' })
+  @ApiOperation({ summary: 'Pause or resume sending for this company, with a reason (audited); reading goes on and the other company carries on' })
   pause(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Body() body: PauseDto) {
-    return this.actions.pause(companyId, user, body.paused);
+    return this.actions.pause(companyId, user, body.paused, body.note);
   }
 
   @Post('send-next')
   @HttpCode(200)
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
-  @ApiOperation({ summary: 'Hand the next job to the agent now, ignoring backoff and pause' })
+  @ApiOperation({ summary: 'Hand the next job to the connector now, ignoring backoff and pause' })
   sendNext(@CompanyId() companyId: string) {
     return this.actions.sendNext(companyId);
   }
@@ -268,16 +337,23 @@ export class TallyConsoleController {
   @Post('nightly')
   @HttpCode(202)
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
-  @ApiOperation({ summary: 'Start a nightly check now; it finishes when the agent’s exports arrive' })
+  @ApiOperation({ summary: 'Start a nightly check now; it finishes when the connector’s exports arrive' })
   startNightly(@CompanyId() companyId: string, @CurrentUser() user: RequestUser) {
     return this.nightly.start(companyId, user);
   }
 
+  @Get('sync-start/preview')
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'What moving the sync start to a date would queue, and the earliest date allowed (nothing is changed)' })
+  syncStartPreview(@CompanyId() companyId: string, @Query() q: SyncStartPreviewQueryDto) {
+    return this.actions.previewSyncStart(companyId, q.date);
+  }
+
   @Put('sync-start')
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
-  @ApiOperation({ summary: 'Set the sync start date' })
+  @ApiOperation({ summary: 'Set the sync start date; moving it back needs a note and stays at or after the floor' })
   syncStart(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Body() body: SyncStartDto) {
-    return this.actions.setSyncStart(companyId, user, body.date);
+    return this.actions.setSyncStart(companyId, user, body.date, body.note);
   }
 
   @Put('tender-banks/:mode')
@@ -301,10 +377,33 @@ export class TallyConsoleController {
     return this.connections.list(companyId, q);
   }
 
+  @Get('setup')
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'The guided setup of a Tally PC: the external app, pairing, the first hello and the consistency checks (0.2.0 step 3-4)' })
+  setupView(@CompanyId() companyId: string, @Query() q: SetupQueryDto) {
+    return this.setup.view(companyId, q.clientId);
+  }
+
+  /** The connector screens' permission (the Connections tab: the setup and the pairings), tally:manage. One small list from code: no paging. */
+  @Get('connector/versions')
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Your connector’s version, the latest, the required minimum and every connector release, newest first (0.2.0 part 5-8c)' })
+  connectorVersions(@CompanyId() companyId: string) {
+    return this.setup.versions(companyId);
+  }
+
+  @Post('setup/check')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Read Tally’s voucher types and the setup’s ledgers and groups by name again for the setup checks (read only, the connector’s fixed templates); full: the whole master list' })
+  setupCheck(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Body() body: SetupCheckDto) {
+    return this.setup.check(companyId, user, new Date(), { full: body?.full === true });
+  }
+
   @Post('connections/:id/resume')
   @HttpCode(200)
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
-  @ApiOperation({ summary: 'Send and read again after Tally stopped twice (all companies of that agent)' })
+  @ApiOperation({ summary: 'Send and read again after Tally stopped twice (all companies of that connector)' })
   resumeConnection(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param('id', SafeIdPipe) id: string, @Body() body: NoteDto) {
     return this.connections.resume(companyId, user, id, body.note);
   }

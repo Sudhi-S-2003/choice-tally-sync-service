@@ -1,0 +1,22 @@
+<!-- 0.2.0 step 3-1 T0, 6 Dec 2026: TallyPrime 7.2 (Educational) on CHOICE TRADE LINKS, test vouchers of Rs 1 dated 2 Dec 2026, deleted after.
+     Reduced to the elements tally-sync reads; the stock item masked; the ledger names are the test ledgers and Tally defaults. -->
+<ENVELOPE>
+ <HEADER>
+  <VERSION>1</VERSION>
+  <STATUS>1</STATUS>
+ </HEADER>
+ <BODY>
+  <DATA>
+   <COLLECTION>
+    <LEDGER NAME="ZZ CHOICE ERP TEST - safe to delete">
+     <GUID>fdf6aa3e-a8ad-4f35-a0a0-0d4092966cd1-00004177</GUID>
+     <PARENT>Sundry Debtors</PARENT>
+     <PARTYGSTIN></PARTYGSTIN>
+     <ISBILLWISEON>Yes</ISBILLWISEON>
+     <AFFECTSSTOCK>No</AFFECTSSTOCK>
+     <ALTERID>121819</ALTERID>
+    </LEDGER>
+   </COLLECTION>
+  </DATA>
+ </BODY>
+</ENVELOPE>

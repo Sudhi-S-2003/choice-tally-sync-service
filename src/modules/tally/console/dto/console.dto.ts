@@ -86,8 +86,8 @@ export class JobsListQueryDto extends DatedListDto {
 
   /** One of the console's own lists, in its order, where the console's first page ends: state, lane and kind are then not used. */
   @IsOptional()
-  @IsIn(['needs-person', 'queue', 'recent', 'not-checked'])
-  view?: 'needs-person' | 'queue' | 'recent' | 'not-checked';
+  @IsIn(['needs-person', 'queue', 'recent', 'not-checked', 'numbers-waiting'])
+  view?: 'needs-person' | 'queue' | 'recent' | 'not-checked' | 'numbers-waiting';
 }
 
 export class NameFixesListQueryDto extends CursorListDto {
@@ -126,7 +126,7 @@ export class DifferencesListQueryDto extends DatedListDto {
   @IsIn(FOUND_BY)
   foundBy?: string;
 
-  /** STATUTORY: an IRN or an e-way bill number that differs. */
+  /** STATUTORY: an IRN, an e-way bill number, or the voucher number Tally gave a sale or credit note (0.2.0 step 4-1), that differs. */
   @IsOptional()
   @IsIn(['STATUTORY'])
   cause?: string;
@@ -153,6 +153,13 @@ export class XmlQueryDto {
 export class PauseDto {
   @IsBoolean()
   paused!: boolean;
+
+  /** Why (0.2.0 step 3-5, D2-56): required for a pause and a resume alike, kept in the audit. Empty or missing is NOTE_REQUIRED, from the service. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  @Matches(NO_CONTROL_CHARS, { message: 'note contains invalid characters' })
+  note?: string;
 }
 
 /** Empty or missing is NAME_REQUIRED, from the service, not a validation failure. */
@@ -193,6 +200,20 @@ export class SyncStartDto {
   @IsString()
   @MaxLength(10)
   date?: string;
+
+  // Required when the start moves back (0.2.0 piece 12): why, kept in the audit
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  @Matches(NO_CONTROL_CHARS, { message: 'note contains invalid characters' })
+  note?: string;
+}
+
+/** GET /tally/sync-start/preview?date=YYYY-MM-DD (0.2.0 piece 12). */
+export class SyncStartPreviewQueryDto {
+  @IsString()
+  @MaxLength(10)
+  date!: string;
 }
 
 export class TenderBankDto {
@@ -284,4 +305,40 @@ export class ConnectionModeDto {
   @IsString()
   @MaxLength(10)
   syncStart?: string;
+}
+
+/** GET /tally/setup (0.2.0 step 3-4): before pairing, the external app chosen on the setup's first step (its id, a UUID). */
+export class SetupQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  clientId?: string;
+}
+
+/** POST /tally/ledger-balances (0.2.0 step 5-5): one ledger's balance read from Tally, by its name as Tally holds it. */
+export class LedgerBalanceDto {
+  @trimmed()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(200)
+  @Matches(NO_CONTROL_CHARS, { message: 'ledger contains invalid characters' })
+  ledger!: string;
+}
+
+/** GET /tally/ledger-balances: by ledger name, keyset pages; `differs` keeps those whose Tally balance and the app's differ. */
+export class LedgerBalancesQueryDto extends CursorListDto {
+  @IsOptional()
+  @Transform(({ value }) => (value === 'true' ? true : value === 'false' ? false : value))
+  @IsBoolean()
+  differs?: boolean;
+
+  @SearchText()
+  search?: string;
+}
+
+/** POST /tally/setup/check: `full` asks for the whole master list instead of the setup's names one by one (0.2.0 step 5-5). */
+export class SetupCheckDto {
+  @IsOptional()
+  @IsBoolean()
+  full?: boolean;
 }

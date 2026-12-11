@@ -34,24 +34,40 @@ export interface OrderTotals {
   cgstAmount: number;
   sgstAmount: number;
   igstAmount: number;
-  /** Freight, untaxed, posted to the company's carriage ledger. */
+  /** Freight's value, posted to the company's freight ledger; taxed at 18%, SAC 9965 (0.2.0 D2-52). */
   extraCharges: number;
+  /** Freight's GST (freightAmounts): inside grandTotal and posted on the CGST, SGST or IGST ledger, never in cgstAmount and the rest */
+  freightGst: LineAmounts;
   /** The invoice-level discount, after tax: its own negative line before the round-off. */
   discountAmount: number;
   roundOff: number;
   grandTotal: number;
 }
 
-/** Sums line amounts and rounds the payable to the nearest rupee (Tally "ROUNDED OFF"). The discount comes after tax. */
-export function orderTotals(lines: LineAmounts[], extraCharges = 0, discountAmount = 0): OrderTotals {
+/** Freight's GST rate and SAC (0.2.0 D2-52, the accountant's decision): the same in order-sales, compliance and the web. */
+export const FREIGHT_GST_RATE = 18;
+export const FREIGHT_SAC = '9965';
+
+/**
+ * Freight as its own taxed line (0.2.0 D2-52): 18% whatever the goods' rate, CGST 9% + SGST 9% within the state or IGST 18%
+ * across, rounded as a goods line is, so the voucher's tax matches the invoice's to the paisa.
+ */
+export const freightAmounts = (freight: number, interState: boolean): LineAmounts => lineAmounts(1, round2(freight), FREIGHT_GST_RATE, interState);
+
+/**
+ * Sums line amounts and rounds the payable to the nearest rupee (Tally "ROUNDED OFF"). The discount comes after tax. Freight comes
+ * with its GST at 18% (freightAmounts), across states when `interState`; a document with no freight is the same either way.
+ */
+export function orderTotals(lines: LineAmounts[], extraCharges = 0, discountAmount = 0, interState = false): OrderTotals {
   const sum = (f: (l: LineAmounts) => number) => round2(lines.reduce((s, l) => s + f(l), 0));
   const subtotal = sum((l) => l.taxableAmount);
   const cgstAmount = sum((l) => l.cgstAmount);
   const sgstAmount = sum((l) => l.sgstAmount);
   const igstAmount = sum((l) => l.igstAmount);
-  const raw = round2(subtotal + cgstAmount + sgstAmount + igstAmount + extraCharges - discountAmount);
+  const freightGst = freightAmounts(extraCharges, interState);
+  const raw = round2(subtotal + cgstAmount + sgstAmount + igstAmount + freightGst.lineTotal - discountAmount);
   const grandTotal = Math.round(raw);
   return {
-    subtotal, cgstAmount, sgstAmount, igstAmount, extraCharges: round2(extraCharges), discountAmount: round2(discountAmount), roundOff: round2(grandTotal - raw), grandTotal,
+    subtotal, cgstAmount, sgstAmount, igstAmount, extraCharges: freightGst.taxableAmount, freightGst, discountAmount: round2(discountAmount), roundOff: round2(grandTotal - raw), grandTotal,
   };
 }

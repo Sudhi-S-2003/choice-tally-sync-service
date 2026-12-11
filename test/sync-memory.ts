@@ -4,7 +4,7 @@ import { Client } from 'pg';
 import { clientOf, dropDatabases, makeDatabase, urlOf } from './db';
 import { FakeReaders } from './fakes';
 import { FakeTally } from './fake-tally';
-import { agentOf, CLIENT, connOf, ownerViews, pair, services, sha } from './harness';
+import { connectorOf, CLIENT, connOf, ownerViews, pair, services, sha } from './harness';
 
 const N = Number(process.argv[2] ?? 100_000);
 const PER_PART = 9_000;
@@ -25,7 +25,7 @@ const DAYS = 300;
   for (let from = 1; from <= N; from += 50_000) {
     await pg.query(`
       INSERT INTO tally_voucher_links (id, "companyId", mode, epoch, "masterId", "alterId", "voucherType", number, date, party, amount, parsed, "lastReadAt")
-      SELECT gen_random_uuid()::text, 'CTL', 'SIMULATED', 0, n, 100 + n, 'Journal', 'J-' || n, CURRENT_DATE - (n % ${DAYS}), 'Party ' || (n % 500), 100,
+      SELECT gen_random_uuid(), 'CTL', 'SIMULATED', 0, n, 100 + n, 'Journal', 'J-' || n, CURRENT_DATE - (n % ${DAYS}), 'Party ' || (n % 500), 100,
              jsonb_build_object('voucherType', 'Journal', 'number', 'J-' || n, 'date', to_char(CURRENT_DATE - (n % ${DAYS}), 'YYYY-MM-DD'), 'party', 'Party ' || (n % 500), 'narration', NULL, 'stock', '[]'::jsonb,
                'ledgers', jsonb_build_array(jsonb_build_object('ledger', 'Party ' || (n % 500), 'amount', -100, 'party', TRUE, 'bills', '[]'::jsonb), jsonb_build_object('ledger', 'Office', 'amount', 100, 'party', FALSE, 'bills', '[]'::jsonb))), now() - interval '2 days'
         FROM generate_series(${from}, ${Math.min(from + 49_999, N)}) n`);
@@ -42,13 +42,13 @@ const DAYS = 300;
     peakHeap = Math.max(peakHeap, m.heapUsed);
     peakRss = Math.max(peakRss, m.rss);
   }, 20);
-  const agent = agentOf(CLIENT);
+  const connector = connectorOf(CLIENT);
   const started = await s.nightly.start('CTL', { id: 'system' } as any);
-  const types: any = ((await s.agent.readRequests(agent, 'CTL', 1)) as any).requests[0];
+  const types: any = ((await s.connector.readRequests(connector, 'CTL', 1)) as any).requests[0];
   const typesXml = '<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><VOUCHERTYPE NAME="Journal"><PARENT>Journal</PARENT><VOUCHERNUMBERSERIES.LIST><NAME>Default</NAME><NUMBERINGMETHOD>Manual</NUMBERINGMETHOD><PREVENTDUPLICATES>Yes</PREVENTDUPLICATES></VOUCHERNUMBERSERIES.LIST></VOUCHERTYPE></DATA></BODY></ENVELOPE>';
-  await s.agent.upload(agent, 'CTL', { requestId: types.requestId, exportId: types.exportId, part: 1, parts: 1, last: true, sha256: sha(typesXml), xml: typesXml } as any);
+  await s.connector.upload(connector, 'CTL', { company: tally.company, requestId: types.requestId, exportId: types.exportId, part: 1, parts: 1, last: true, sha256: sha(typesXml), xml: typesXml } as any);
   await s.reads.process(types.requestId);
-  const list: any = ((await s.agent.readRequests(agent, 'CTL', 1)) as any).requests[0];
+  const list: any = ((await s.connector.readRequests(connector, 'CTL', 1)) as any).requests[0];
   const row = (n: number) =>
     `<VOUCHER REMOTEID="own-${n}" VCHTYPE="Journal"><DATE>${today[n % DAYS]}</DATE><VOUCHERTYPENAME>Journal</VOUCHERTYPENAME><VOUCHERNUMBER>J-${n}</VOUCHERNUMBER><PARTYLEDGERNAME>Party ${n % 500}</PARTYLEDGERNAME><AMOUNT>-100.00</AMOUNT><GUID>own-${n}</GUID><REMOTEGUID/>` +
     `<MASTERID>${n}</MASTERID><ALTERID>${n % 1000 === 0 ? 20_000_000 + n : 100 + n}</ALTERID><ISCANCELLED>No</ISCANCELLED><ISOPTIONAL>No</ISOPTIONAL><ISPOSTDATED>No</ISPOSTDATED></VOUCHER>`;
@@ -61,7 +61,7 @@ const DAYS = 300;
     largest = Math.max(largest, Buffer.byteLength(xml));
     const last = from + PER_PART > N;
     part++;
-    await s.agent.upload(agent, 'CTL', { requestId: list.requestId, exportId: list.exportId, part, parts: last ? part : null, last, ms: 1, sha256: sha(xml), xml } as any);
+    await s.connector.upload(connector, 'CTL', { company: tally.company, requestId: list.requestId, exportId: list.exportId, part, parts: last ? part : null, last, ms: 1, sha256: sha(xml), xml } as any);
   }
   const tUp = Date.now();
   await s.reads.process(list.requestId);
@@ -69,7 +69,7 @@ const DAYS = 300;
   // The changed ones are asked for 50 at a time; here they are answered as still the same, so the run ends
   let asked = 0;
   for (let i = 0; i < 400; i++) {
-    const reqs: any[] = ((await s.agent.readRequests(agent, 'CTL', 5)) as any).requests;
+    const reqs: any[] = ((await s.connector.readRequests(connector, 'CTL', 5)) as any).requests;
     if (!reqs.length) {
       await s.pull.work((await connOf(s, 'CTL'))!);
       // A tick works a bounded number of steps: the next ones go on, as the scan's rounds do
@@ -79,7 +79,7 @@ const DAYS = 300;
     for (const r of reqs) {
       asked++;
       const xml = `<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA>${(r.params.ids as number[]).map((n) => row(n).replace('</VOUCHER>', `<ALLLEDGERENTRIES.LIST><LEDGERNAME>Party ${n % 500}</LEDGERNAME><ISPARTYLEDGER>Yes</ISPARTYLEDGER><AMOUNT>-100.00</AMOUNT></ALLLEDGERENTRIES.LIST><ALLLEDGERENTRIES.LIST><LEDGERNAME>Office</LEDGERNAME><AMOUNT>100.00</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER>`)).join('')}</DATA></BODY></ENVELOPE>`;
-      await s.agent.upload(agent, 'CTL', { requestId: r.requestId, exportId: r.exportId, part: 1, parts: 1, last: true, ms: 1, sha256: sha(xml), xml } as any);
+      await s.connector.upload(connector, 'CTL', { company: tally.company, requestId: r.requestId, exportId: r.exportId, part: 1, parts: 1, last: true, ms: 1, sha256: sha(xml), xml } as any);
       await s.reads.process(r.requestId);
     }
   }

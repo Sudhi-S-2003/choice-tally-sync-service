@@ -11,12 +11,12 @@ const LOOK_MS = 2_000;
 const MUTE_MS = 10_000;
 
 /**
- * Wakes the agent's waiting long poll when its company's queue changed (fault F15), so a push starts at once instead of at the
+ * Wakes the connector's waiting long poll when its company's queue changed (fault F15), so a push starts at once instead of at the
  * next 2 s look.
  *
  * Redis publish, after the commit, and not LISTEN/NOTIFY: the database is reached through PgBouncer in transaction mode, which
  * carries a NOTIFY but no LISTEN, so listening would take one more direct PostgreSQL session per pod, from the same few the
- * migrations use. Redis is here already (sessions, the agent's guard), costs one more connection per pod, and a wake may be
+ * migrations use. Redis is here already (sessions, the connector's guard), costs one more connection per pod, and a wake may be
  * lost without harm: a 2 s look stands behind it. The look is one indexed statement for every poll of the pod together, made
  * only while one waits; a poll that nothing concerns makes no query at all.
  */

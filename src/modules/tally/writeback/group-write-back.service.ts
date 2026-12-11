@@ -43,12 +43,12 @@ export class GroupWriteBackService {
     let settled = 0;
     let after = BigInt(0);
     for (let i = 0; i < PAGES; i++) {
-      const jobs = await this.prisma.tallyJob.findMany({
-        where: { writeBack: 'PENDING', seq: { gt: after } },
-        orderBy: { seq: 'asc' },
-        take: BATCH,
-        select: { id: true, seq: true, companyId: true, docId: true, docNo: true, payloadXml: true },
-      });
+      // On the partial tally_jobs_write_back_pending_idx, in its order (0.2.0 step 5-17). Raw, the condition written out: a value the
+      // client sends as a parameter cannot prove the index's condition in a generic plan
+      const jobs = await this.prisma.$queryRaw<{ id: string; seq: bigint; companyId: string; docId: string; docNo: string; payloadXml: string }[]>`
+        SELECT id, seq, "companyId", "docId", "docNo", "payloadXml" FROM tally_jobs
+         WHERE "writeBack" = 'PENDING' AND seq > ${after}::bigint
+         ORDER BY seq LIMIT ${BATCH}::int`;
       const page = await this.tell(jobs);
       settled += page.settled;
       // Nobody answers: the same holds for the rest of this round. One customer that is refused holds up none of the others

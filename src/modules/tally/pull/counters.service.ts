@@ -6,11 +6,11 @@ import { AlertsService } from '../alerts/alerts.service';
 import { NightlyService } from '../console/nightly.service';
 import { FEW_KNOWN, SILENCE_MS } from '../domain/rules';
 import { withCompanyLock } from '../queue/company-lock';
-import { PullRequestsService } from './requests.service';
+import { hasKind, PullRequestsService } from './requests.service';
 
 type Db = Prisma.TransactionClient;
 
-/** A report the agent made this much before the last one is a clock that was put right, not a report that came late. */
+/** A report the connector made this much before the last one is a clock that was put right, not a report that came late. */
 const CLOCK_PUT_RIGHT_MS = 10 * 60 * 1000;
 
 /** What Tally's company list said of one company. */
@@ -18,7 +18,7 @@ export interface HeardCounters {
   altVchId: number | null;
   altMstId: number | null;
   open: boolean;
-  /** When Tally said it (the agent's own time of the list). Null in a hello, whose clock is the hello's, not the list's. */
+  /** When Tally said it (the connector's own time of the list). Null in a hello, whose clock is the hello's, not the list's. */
   saidAt: Date | null;
 }
 
@@ -82,13 +82,15 @@ export class CountersService {
       await this.checkDue(db, counted.id, now);
       const updated = (await db.tallyConnection.findUnique({ where: { id: counted.id } }))!;
       await this.requests.askChanges(db, updated, now);
-      // A ledger or item made or renamed in Tally: the names again, inside the same budget. Not for now: the schedule asks for them
-      if (mst != null && fresh.mstCounter != null && mst > fresh.mstCounter) {
+      // A ledger or item made or renamed in Tally: read by change number, type by type (0.2.0 step 5-5), from a connector that has the
+      // light read; else the names again, inside the same budget. Not for now: the schedule asks for them
+      if (mst != null && fresh.mstCounter != null && mst > fresh.mstCounter && hasKind(updated, 'EXPORT_MASTERS_ALTERED')) await this.requests.askMasterChanges(db, updated, now, fresh.mstCounter);
+      else if (mst != null && fresh.mstCounter != null && mst > fresh.mstCounter) {
         const names = await this.requests.namesBehind(db, updated, now);
-        if (this.requests.mayScan(names, now)) await this.requests.askMasters(db, updated, now);
+        if (this.requests.mayScan(names, now, await this.requests.p95Of(db, updated.mode, 'EXPORT_MASTERS'))) await this.requests.askMasters(db, updated, now);
       }
-    }, { wait: true, timeoutMs: 30_000, lockTimeoutMs: 8_000 });
-    // The agent says it again; nothing was recorded
+    }, { wait: true, timeoutMs: 30_000, lockTimeoutMs: 8_000, refuseWhenBusy: true });
+    // The connector says it again; nothing was recorded
     if (!res.ran) throw new ConflictException({ error: ERROR_CODES.LEASE_LOST, message: 'The queue is busy: report again.' });
   }
 
@@ -124,7 +126,7 @@ export class CountersService {
     await db.tallyConnection.updateMany({ where: { id: conn.id, OR: [{ recheckSince: null }, { recheckSince: { gt: since } }] }, data: { recheckSince: since } });
   }
 
-  /** A history answer that proves nothing (from before a stop, or kept while the agent was not heard) is asked for again; no try is used. */
+  /** A history answer that proves nothing (from before a stop, or kept while the connector was not heard) is asked for again; no try is used. */
   async askAgain(db: Db | PrismaService, conn: Pick<TallyConnection, 'companyId' | 'mode' | 'epoch'>, id?: string): Promise<void> {
     const old = await db.tallyReadRequest.findMany({ where: { ...(id ? { id } : {}), companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, reason: 'HISTORY', OR: [{ state: 'LEASED' }, { state: 'DONE', stagedAt: null }] }, select: { id: true }, take: 10 });
     if (!old.length) return;
@@ -216,6 +218,9 @@ export class CountersService {
     // Tally's side of every day is counted from the new epoch's vouchers
     await db.tallyDayTotal.updateMany({ where: { companyId, mode, dimension: 'DAY' }, data: { dirty: true } });
     await this.requests.cursor(db, updated, 'CHANGES', '', vch ?? BigInt(0));
+    // The masters too: read by change number from the counter heard, and the whole list, as anything may have gone (0.2.0 step 5-5)
+    if (mst != null) await this.requests.cursor(db, updated, 'MASTER_CHANGES', '', mst);
+    await this.requests.namesBehind(db, updated, now);
     await this.alerts.paused(db, updated, 'TALLY_WENT_BACK', now);
     await this.nightly.create(db, updated, { id: 'system' }, now, { reason: 'RESTORE', inBudget: true });
     this.logger.warn(`${companyId}: Tally went back; epoch ${updated.epoch} begins and sending is held`);

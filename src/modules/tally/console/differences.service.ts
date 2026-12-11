@@ -31,7 +31,7 @@ const beingBroughtIn = () =>
 
 /**
  * Settling a difference between the app and Tally (demo console.ts): nothing overwrites either side by itself.
- * Differences are opened by a read-back that differs (agent.service.ts), by the regular read and by the nightly check
+ * Differences are opened by a read-back that differs (connector.service.ts), by the regular read and by the nightly check
  * (reads/reconcile.service.ts, nightly.service.ts). Each step here is a person's, and audited.
  */
 @Injectable()
@@ -46,7 +46,7 @@ export class DifferencesService {
   ) {}
 
   private async locked<T>(companyId: string, fn: (db: Db) => Promise<T>): Promise<T> {
-    const res = await withCompanyLock(this.prisma, companyId, fn, { wait: true, timeoutMs: 60_000 });
+    const res = await withCompanyLock(this.prisma, companyId, fn, { wait: true, timeoutMs: 60_000, refuseWhenBusy: true });
     if (!res.ran) throw new ConflictException({ error: ERROR_CODES.INVALID_STATE, message: 'The queue is busy: try again in a moment.' });
     return res.value;
   }
@@ -106,8 +106,13 @@ export class DifferencesService {
       data: { state, note, settledBy: user.id, settledAt: new Date(), ...(appEffect !== undefined ? { appEffect } : {}) },
     });
     if (res.count !== 1) throw beingBroughtIn();
+    // 0.2.0 piece 12a (F-e): a person saw Tally's version as last read, so its change number is the one an ALTER or CANCEL of it is
+    // compared with from now on: changed in Tally again after this, it waits for a person again
+    if (d.kind === 'EDITED') await db.$executeRaw`UPDATE tally_voucher_links SET "readBackAlterId" = "alterId" WHERE id = ${d.voucherLinkId}::uuid`;
     // Settled: what it did to the app's figures is in them now, or a person decided it never will be (P4 section 7)
     await db.tallyPendingEffect.deleteMany({ where: { differenceId: d.id } });
+    // D2-49: its system alert resolved with it (only EDITED and DELETED have one)
+    await this.reconcile.differenceClosed(db, d, state, new Date());
     return (await db.tallyDifference.findUnique({ where: { id: d.id } }))!;
   }
 
@@ -166,7 +171,7 @@ export class DifferencesService {
         },
       });
       await db.tallyAttempt.create({ data: { jobId: fresh.id, outcome: 'PERSON', text: `Re-send of the app's version asked for (${d.kind === 'DELETED' ? 'missing from Tally' : 'edited in Tally'}).`, by: user.id, at: now } });
-      // The job it differs from stays different until Tally has taken this one (agent.service.ts synced)
+      // The job it differs from stays different until Tally has taken this one (connector.service.ts synced)
       await this.settle(db, d, 'RESENT', user, null);
       await this.queue.refreshHolds(db, (await db.tallyConnection.findUnique({ where: { id: conn.id } })) ?? conn, ctx.book.mapping, now);
       await this.audit.log(db, companyId, user, TALLY_AUDIT.RESEND, `${d.docNo ?? d.number ?? d.voucherType}: the app's version goes to Tally again.`, { differenceId: d.id, jobId: fresh.id, ref: prev.ref });
@@ -179,7 +184,10 @@ export class DifferencesService {
   }
 
   /** What accepting Tally's version would still need in the app. An issued document is never changed quietly. */
-  private appEffectOf(job: TallyJob | null, tally: ParsedVoucher, withAmounts: boolean): string | null {
+  private appEffectOf(d: TallyDifference, job: TallyJob | null, tally: ParsedVoucher, withAmounts: boolean, cancelled: boolean): string | null {
+    if (d.kind === 'DELETED' || cancelled) {
+      return job && `${d.number ?? job.docNo} is ${cancelled ? 'cancelled' : 'no longer'} in Tally and stays in the app with all it changed there, such as dues and stock. If it should not stand in the app either, ${job.kind === 'SALES' ? 'raise a credit note for the whole invoice: that note stays in the app only' : 'correct it through the normal document'}.`;
+    }
     // The document itself, not a version of Tally's accepted earlier
     const app = job ? parsedOf({ compareTo: null, payloadXml: job.payloadXml }) ?? parsedOf(job) : null;
     if (!app) return null;
@@ -203,9 +211,10 @@ export class DifferencesService {
       if (d.kind !== 'EDITED' && d.kind !== 'DELETED') throw new ConflictException({ error: ERROR_CODES.INVALID_STATE, message: 'An entry made only in Tally is brought in or resolved, not accepted.' });
       const job = await this.judgedJob(db, d);
       const tally = await this.tallyVersion(db, d);
+      const cancelled = d.kind === 'EDITED' && !!(await db.tallyVoucherLink.findUnique({ where: { id: d.voucherLinkId }, select: { cancelled: true } }))?.cancelled;
       const atCost = !!job && AT_COST.includes(job.kind as TallyJobKind);
       // The difference view (tally:view) may show the gap; the audit line never names a figure at cost
-      const appEffect = [d.cause === 'STATUTORY' ? 'The IRN or e-way bill in Tally is not the app’s: only one may stand. The app’s stays as it is.' : null, this.appEffectOf(job, tally, true)].filter(Boolean).join(' ') || null;
+      const appEffect = [d.cause === 'STATUTORY' ? 'The IRN, e-way bill or voucher number in Tally is not the app’s: only one may stand. The app’s stays as it is.' : null, this.appEffectOf(d, job, tally, true, cancelled)].filter(Boolean).join(' ') || null;
       const settled = await this.settle(db, d, 'ACCEPTED', user, note, appEffect);
       if (job) {
         await this.bindWaiting(db, d, job);
@@ -217,7 +226,7 @@ export class DifferencesService {
         await markDirty(db, job.companyId, job.mode, [job.docDate]);
       }
       await this.letGo(db, d, tally, user, `Tally's version accepted: ${note}`, now);
-      const effectForAudit = atCost ? this.appEffectOf(job, tally, false) : appEffect;
+      const effectForAudit = atCost ? this.appEffectOf(d, job, tally, false, cancelled) : appEffect;
       await this.audit.log(db, companyId, user, TALLY_AUDIT.DIFFERENCE_ACCEPTED, `${d.docNo ?? d.number ?? d.voucherType}: Tally's version accepted: ${note}. ${effectForAudit ?? ''}`.trim(), { differenceId: d.id, ref: d.jobRef });
       return diffView(settled, job ? (await db.tallyJob.findUnique({ where: { id: job.id } })) : null, settledBy(user));
     });
@@ -279,6 +288,8 @@ export class DifferencesService {
       data: {
         companyId: d.companyId, mode: d.mode, kind: 'DIRECT', voucherLinkId: link.id, voucherType: now.voucherType, number: now.number, date: toDbDate(now.date), party: now.party, foundBy: d.foundBy,
         tally: now as unknown as Prisma.InputJsonValue,
+        // 0.2.0 step 5-6: a voucher type the app has no document for says so from the start
+        refusedReason: await this.reconcile.typeReason(db, d.companyId, now.voucherType),
       },
     });
   }

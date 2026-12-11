@@ -19,18 +19,6 @@ export const MASTER_FIELDS: Record<MasterType, MasterField[]> = {
   STOCKITEM: [{ tag: 'PARENT', label: 'Under' }, { tag: 'BASEUNITS', label: 'Unit' }],
 };
 
-/**
- * Sent as well, and not compared yet: how TallyPrime exports each of them is not known (experiment E28, on a copy, before go-live).
- * An edit of one of these in Tally is still written over by an alteration. Moved to MASTER_FIELDS as each is proved.
- */
-export const MASTER_FIELDS_E28: Record<MasterType, string[]> = {
-  LEDGER: [
-    'GSTREGISTRATIONTYPE', 'BILLCREDITPERIOD', 'ISBILLWISEON', 'TAXTYPE', 'COUNTRYOFRESIDENCE', 'LEDGSTREGDETAILS.LIST (GSTIN, STATE, PLACEOFSUPPLY, GSTREGISTRATIONTYPE)',
-    'LEDMAILINGDETAILS.LIST (ADDRESS, PINCODE, STATE, MAILINGNAME, COUNTRY)',
-  ],
-  STOCKITEM: ['CATEGORY', 'GSTAPPLICABLE', 'GSTTYPEOFSUPPLY', 'COSTINGMETHOD', 'GSTDETAILS.LIST (TAXABILITY, rates)', 'HSNDETAILS.LIST (HSNCODE)'],
-};
-
 /** Values by field: a field is there when the XML carries its element; null when that is empty. */
 export type MasterValues = Record<string, string | null>;
 export interface MasterDiff { tag: string; label: string; app: string | null; agreed: string | null; tally: string | null }
@@ -40,7 +28,12 @@ export interface MasterDiff { tag: string; label: string; app: string | null; ag
  * app knows. `seen`: what Tally held when the job went to a person. `over`: the same, once they chose to send over it. `accepted`:
  * the same, once they chose to keep it.
  */
-export interface MasterCheck { fallback?: MasterValues; seen?: MasterValues; over?: MasterValues; accepted?: MasterValues; diffs?: MasterDiff[] }
+/**
+ * 0.2.0 step 3: seenGuid, the GUID of a same-named master a person was shown (MASTER_NAME_TAKEN); link and linkBy, the one they chose to
+ * link by Retry, and who. 0.2.0 3-2: seenName, the name Tally's master linked by its GUID was found under (MASTER_RENAMED_IN_TALLY);
+ * guidGone, the linked GUID Tally no longer has, once a person's Retry chose to look it up by its name (MASTER_NOT_IN_TALLY).
+ */
+export interface MasterCheck { fallback?: MasterValues; seen?: MasterValues; over?: MasterValues; accepted?: MasterValues; diffs?: MasterDiff[]; seenGuid?: string; link?: string; linkBy?: string; seenName?: string; guidGone?: string }
 
 /** The compared fields of a master element, as far as it carries them. */
 export function masterValues(type: MasterType, n: XmlNode): MasterValues {

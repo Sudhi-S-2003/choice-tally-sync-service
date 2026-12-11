@@ -1,12 +1,17 @@
 // How jobs and differences are shown on the console (demo console.ts jobRow, diffView). No BigInt leaves here: JSON has none.
 import { createHash } from 'crypto';
-import { TallyConnection, TallyDifference, TallyJob, TallyPullCursor, TallyVoucherLink } from '@prisma/client';
+import { TallyConnection, TallyDifference, TallyJob, TallyPullCursor, TallyReadTemplate, TallyVoucherLink } from '@prisma/client';
 import { fromDbDate } from '../../../common/utils/date.util';
+import { isUuid } from '../../../common/utils/uuidv7.util';
 import { CHOICE_TEXT, DIFFERENCE_KIND_LABEL, HOW_TO_FIX, KIND_LABEL, NOT_CHECKED_LABEL, STATE_LABEL } from '../domain/labels';
 import type { TallyErrorCode, TallyJobKind, TallyJobState } from '../domain/types';
 import { expectedStatutory } from '../domain/reconcile';
 import { hiddenText } from '../pull/period';
+import { READ_KIND_LABEL } from '../pull/read-templates';
 import { ParsedVoucher, parseVoucher, plainLines, voucherTotal } from '../domain/xml';
+import { reportFailingOf, reportFailingText } from '../domain/report-failing';
+import { CircuitState, connectorStateView } from '../domain/connector-state';
+import { connectorUpdateOf, DEFAULT_MIN_CONNECTOR_VERSION } from '../connector/connector-version';
 
 /** A @db.Date value as its business date, YYYY-MM-DD (date.util fromDbDate); null stays null. */
 export const fmtDate = (d: Date | null | undefined) => fromDbDate(d);
@@ -15,11 +20,11 @@ export const fmtAt = (d: Date | null | undefined) => (d ? d.toISOString() : null
 /** The columns a job row shows: never the payload, which lists read without (GET /tally/jobs, the console). */
 export const JOB_ROW_SELECT = {
   id: true, ref: true, kind: true, action: true, lane: true, docNo: true, docDate: true, party: true, voucherType: true, state: true, heldReason: true, attempts: true,
-  errorCode: true, errorText: true, problem: true, origin: true, mode: true, createdAt: true, syncedAt: true, seq: true, masterCheck: true, leasedAt: true, step: true, notCheckedSince: true,
+  errorCode: true, errorText: true, problem: true, origin: true, mode: true, createdAt: true, syncedAt: true, seq: true, masterCheck: true, leasedAt: true, step: true, notCheckedSince: true, voucherNo: true, tallyNumber: true,
 } as const;
 export type JobRowSource = Pick<TallyJob, keyof typeof JOB_ROW_SELECT>;
 
-/** A step Tally has been at for a while: the agent holds it, and says so in its hellos. */
+/** A step Tally has been at for a while: the connector holds it, and says so in its hellos. */
 function workingOn(j: Pick<JobRowSource, 'state' | 'step' | 'leasedAt'>, now = new Date()) {
   if (j.state !== 'SENDING' || !j.leasedAt) return null;
   const minutes = Math.floor((now.getTime() - j.leasedAt.getTime()) / 60_000);
@@ -32,6 +37,17 @@ function notCheckedOf(j: Pick<JobRowSource, 'state' | 'notCheckedSince'>) {
   return { since: j.notCheckedSince.toISOString(), text: 'Tally confirmed this and stopped soon after. It could not be read again since, so whether Tally kept it is not known. Resume the reads, or look in Tally; the night check finds it too.' };
 }
 
+/**
+ * The number a person knows the document by. One with no number of its own (a receipt: Tally gives it) is kept under its id, which
+ * nobody can read: Tally's number once it came, till then words (16 Dec 2026). A sale sent without a number, for Tally to give one, shows
+ * that number with its order's beside it: its later alteration is listed by the number alone, and the two looked like two sales.
+ */
+export const NUMBER_PENDING = 'Number pending from Tally';
+export const shownNo = (j: Pick<JobRowSource, 'docNo' | 'voucherNo' | 'tallyNumber'>) => {
+  if (isUuid(j.docNo)) return j.tallyNumber ?? j.voucherNo ?? NUMBER_PENDING;
+  return j.voucherNo === null && j.tallyNumber && j.tallyNumber !== j.docNo ? `${j.tallyNumber} (${j.docNo})` : j.docNo;
+};
+
 export function jobRow(j: JobRowSource) {
   const notChecked = notCheckedOf(j);
   return {
@@ -41,7 +57,7 @@ export function jobRow(j: JobRowSource) {
     kindLabel: KIND_LABEL[j.kind as TallyJobKind],
     action: j.action,
     lane: j.lane,
-    docNo: j.docNo,
+    docNo: shownNo(j),
     docDate: fmtDate(j.docDate),
     party: j.party,
     voucherType: j.voucherType,
@@ -64,7 +80,6 @@ export function jobRow(j: JobRowSource) {
     seq: Number(j.seq),
   };
 }
-export type JobRow = ReturnType<typeof jobRow>;
 
 /** The voucher a job is judged by: Tally's version once accepted, else what it sends. Masters have none. */
 export function parsedOf(j: Pick<TallyJob, 'compareTo' | 'payloadXml'>): ParsedVoucher | null {
@@ -166,7 +181,14 @@ function bringInView(raw: unknown) {
   };
 }
 
-export function connectionView(c: TallyConnection) {
+/** A result the connector could not report, as the console shows it: the job, the step, the tries and the words. */
+export function resultNotReportedView(raw: unknown) {
+  const r = reportFailingOf(raw);
+  return r ? { jobId: r.jobId, step: r.step, tries: r.tries, since: r.since, status: r.status, code: r.code, text: reportFailingText(r) } : null;
+}
+
+/** A connection as the console shows it. `minimum`: MIN_CONNECTOR_VERSION, for "update required / available" (0.2.0 step 3-4). */
+export function connectionView(c: TallyConnection, minimum = DEFAULT_MIN_CONNECTOR_VERSION) {
   return {
     id: c.id,
     companyId: c.companyId,
@@ -180,9 +202,18 @@ export function connectionView(c: TallyConnection) {
     paused: c.paused,
     createdAt: fmtAt(c.createdAt),
     lastHelloAt: fmtAt(c.lastHelloAt),
-    agentVersion: c.agentVersion,
-    agentProduct: c.agentProduct,
+    connectorVersion: c.connectorVersion,
+    // REQUIRED (no jobs until updated), AVAILABLE or CURRENT against the minimum and the latest this release knows of; null before a hello
+    connectorUpdate: connectorUpdateOf(c.connectorVersion, minimum),
+    connectorProduct: c.connectorProduct,
     tallyVersion: c.tallyVersion,
+    // Why Tally does not answer as it should (0.2.0 3-2): NOT_RUNNING, NOT_ANSWERING or SLOW with the connector's words; null when it does
+    tallyTrouble: c.tallyTrouble,
+    tallyTroubleText: c.tallyTroubleText,
+    // A result the connector could not report (0.2.0 3-2), with the words the RESULT_NOT_REPORTED alert uses; null when none
+    resultNotReported: resultNotReportedView(c.reportFailing),
+    // The connector's journal (steps not reported yet, since when) and its circuit toward Tally (0.2.0 3-3); null until it has said them
+    connectorState: connectorStateView({ journalPending: c.journalPending, oldestPendingAt: c.oldestPendingAt, circuit: c.circuit as CircuitState | null, circuitSince: c.circuitSince }, fmtAt),
     tallyReachable: c.tallyReachable,
     companyOpen: c.companyOpen,
     backup: c.backup,
@@ -201,6 +232,12 @@ export function connectionView(c: TallyConnection) {
     restoreToCompare: c.priorToCheck,
     // The dates the period open in Tally did not show, since when, and when it is looked at again
     notShown: c.hiddenFrom && c.hiddenTo ? { from: fmtDate(c.hiddenFrom), to: fmtDate(c.hiddenTo), since: fmtAt(c.hiddenSince), again: fmtAt(c.hiddenUntil), text: hiddenText(c) } : null,
+    // 0.2.0 piece 12: the paired company loaded with another GUID (nothing sent or read meanwhile), with why; the last second copy of the
+    // connector refused; the earliest the sync start may move back to
+    guidRefused: c.guidRefused ? { since: fmtAt(c.guidRefusedAt), text: c.guidRefused } : null,
+    connectorMachine: c.connectorMachine,
+    secondCopy: c.duplicateAt ? { at: fmtAt(c.duplicateAt), machine: c.duplicateMachine } : null,
+    syncStartFloor: fmtAt(c.syncStartFloor),
   };
 }
 
@@ -209,5 +246,17 @@ export function pullView(c: TallyPullCursor) {
   return {
     id: c.id, stream: c.stream, tile: c.tile || null, epoch: c.epoch, state: c.state, position: Number(c.position), upper: c.upper != null ? Number(c.upper) : null, rows: c.rows, unread: c.skipped, lastMs: c.lastMs,
     lastAt: fmtAt(c.lastAt), attempts: c.attempts, errorCode: c.lastErrorCode, parkedAt: fmtAt(c.parkedAt), updatedAt: fmtAt(c.updatedAt),
+  };
+}
+
+/**
+ * One read template, as GET /tally/read-templates shows it (0.2.0 step 5-4). `measured` false: the time is still the T0 figure
+ * it was given at install (no read of it has run here yet); a template with no time at all has `p95Ms` null.
+ */
+export function readTemplateView(t: TallyReadTemplate) {
+  return {
+    kind: t.kind, label: READ_KIND_LABEL[t.kind] ?? t.kind, costClass: t.costClass, growsWithBooks: t.growsWithBooks, measured: t.runs > 0,
+    lastMs: t.lastMs, lastAt: fmtAt(t.lastAt), p95Ms: t.p95Ms, runs: t.runs,
+    suspect: t.suspect, suspectAt: fmtAt(t.suspectAt), suspectReason: t.suspectReason, releasedAt: fmtAt(t.releasedAt), releasedBy: t.releasedBy,
   };
 }

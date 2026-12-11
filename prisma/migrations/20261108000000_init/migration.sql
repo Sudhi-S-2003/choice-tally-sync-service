@@ -47,7 +47,7 @@ CREATE TYPE "TallyVoucherMark" AS ENUM ('OPTIONAL', 'MEMORANDUM', 'POST_DATED');
 CREATE TYPE "TallyTypeCheck" AS ENUM ('OFF', 'WARN', 'HOLD');
 
 -- CreateEnum
-CREATE TYPE "TallyPullStream" AS ENUM ('CHANGES', 'NIGHT_LIST', 'MASTERS', 'TYPES');
+CREATE TYPE "TallyPullStream" AS ENUM ('CHANGES', 'NIGHT_LIST', 'MASTERS', 'TYPES', 'MASTER_CHANGES', 'BALANCES');
 
 -- CreateEnum
 CREATE TYPE "TallyPullState" AS ENUM ('IDLE', 'WAITING', 'STAGED', 'MISSING', 'TOTALS', 'REPORT', 'CLEAN');
@@ -59,7 +59,7 @@ CREATE TYPE "TallyDayDimension" AS ENUM ('DAY', 'TYPE', 'LEDGER', 'ITEM');
 CREATE TYPE "TallyEffectKind" AS ENUM ('PARTY', 'ITEM', 'BANK', 'CASH');
 
 -- CreateEnum
-CREATE TYPE "TallyReadKind" AS ENUM ('EXPORT_ALTERED_WINDOW', 'EXPORT_LIST_BY_TYPE', 'EXPORT_VOUCHERS_BY_MASTERIDS', 'EXPORT_VOUCHER_TYPES', 'EXPORT_MASTERS');
+CREATE TYPE "TallyReadKind" AS ENUM ('EXPORT_ALTERED_WINDOW', 'EXPORT_LIST_BY_TYPE', 'EXPORT_VOUCHERS_BY_MASTERIDS', 'EXPORT_VOUCHER_TYPES', 'EXPORT_MASTERS', 'EXPORT_OPEN_BILLS', 'EXPORT_MASTERS_ALTERED', 'EXPORT_MASTER_BY_NAME', 'EXPORT_LEDGER_BALANCE');
 
 -- CreateEnum
 CREATE TYPE "TallyReadPriority" AS ENUM ('LOOK_UP', 'PULL_ONE', 'HEAVY');
@@ -67,11 +67,20 @@ CREATE TYPE "TallyReadPriority" AS ENUM ('LOOK_UP', 'PULL_ONE', 'HEAVY');
 -- CreateEnum
 CREATE TYPE "TallyReadState" AS ENUM ('PENDING', 'LEASED', 'DONE', 'FAILED');
 
+-- CreateEnum
+CREATE TYPE "TallyCostClass" AS ENUM ('LIGHT', 'MEDIUM', 'HEAVY');
+
+-- CreateEnum
+CREATE TYPE "FailedEventKind" AS ENUM ('REFUSED', 'INVALID', 'FAILED');
+
+-- CreateEnum
+CREATE TYPE "FailedEventStatus" AS ENUM ('PARKED', 'REPLAYED', 'DISMISSED');
+
 -- CreateTable
 CREATE TABLE "tally_connections" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
-    "clientId" TEXT,
+    "clientId" UUID,
     "tallyCompanyName" TEXT NOT NULL,
     "tallyCompanyGuid" TEXT,
     "mode" "TallyMode" NOT NULL DEFAULT 'SIMULATED',
@@ -98,7 +107,7 @@ CREATE TABLE "tally_connections" (
     "breakerAt" TIMESTAMPTZ(3),
     "breakerReason" TEXT,
     "recheckSince" TIMESTAMPTZ(3),
-    "agentKinds" TEXT[] DEFAULT ARRAY[]::TEXT[],
+    "connectorKinds" TEXT[] DEFAULT ARRAY[]::TEXT[],
     "hiddenFrom" DATE,
     "hiddenTo" DATE,
     "hiddenSince" TIMESTAMPTZ(3),
@@ -107,14 +116,30 @@ CREATE TABLE "tally_connections" (
     "heldCode" TEXT,
     "heldAt" TIMESTAMPTZ(3),
     "heldReason" TEXT,
-    "agentVersion" TEXT,
-    "agentProduct" TEXT,
+    "connectorVersion" TEXT,
+    "connectorProduct" TEXT,
     "tallyVersion" TEXT,
+    "tallyTrouble" TEXT,
+    "tallyTroubleText" VARCHAR(100),
+    "reportFailing" JSONB,
+    "journalPending" INTEGER,
+    "oldestPendingAt" TIMESTAMPTZ(3),
+    "circuit" TEXT,
+    "circuitSince" TIMESTAMPTZ(3),
+    "turnAt" TIMESTAMPTZ(3),
     "lastHelloAt" TIMESTAMPTZ(3),
     "tallyReachable" BOOLEAN NOT NULL DEFAULT false,
     "companyOpen" BOOLEAN NOT NULL DEFAULT false,
     "wrongCompany" BOOLEAN NOT NULL DEFAULT false,
     "backup" BOOLEAN NOT NULL DEFAULT false,
+    "guidRefused" TEXT,
+    "guidRefusedAt" TIMESTAMPTZ(3),
+    "connectorInstance" UUID,
+    "connectorMachine" TEXT,
+    "duplicateAt" TIMESTAMPTZ(3),
+    "duplicateMachine" TEXT,
+    "syncStartFloor" TIMESTAMPTZ(3),
+    "numberFirstBefore" TIMESTAMPTZ(3),
     "lastSendAt" TIMESTAMPTZ(3),
     "lastReadAt" TIMESTAMPTZ(3),
     "createdBy" TEXT NOT NULL,
@@ -152,13 +177,13 @@ CREATE TABLE "tally_mappings" (
 
 -- CreateTable
 CREATE TABLE "tally_name_overrides" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "subjectKind" TEXT NOT NULL,
     "subjectId" TEXT NOT NULL,
     "tallyName" TEXT NOT NULL,
     "source" TEXT NOT NULL,
-    "jobId" TEXT,
+    "jobId" UUID,
     "createdBy" TEXT NOT NULL,
     "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMPTZ(3) NOT NULL,
@@ -177,14 +202,89 @@ CREATE TABLE "tally_master_baselines" (
 );
 
 -- CreateTable
+CREATE TABLE "tally_number_gaps" (
+    "id" UUID NOT NULL,
+    "companyId" TEXT NOT NULL,
+    "mode" "TallyMode" NOT NULL,
+    "epoch" INTEGER NOT NULL,
+    "voucherType" TEXT NOT NULL,
+    "fy" INTEGER NOT NULL,
+    "pattern" TEXT NOT NULL,
+    "fromNo" BIGINT NOT NULL,
+    "toNo" BIGINT NOT NULL,
+    "foundAt" TIMESTAMPTZ(3) NOT NULL,
+    "runId" UUID,
+    "padTo" INTEGER,
+    "lookAgainAt" TIMESTAMPTZ(3),
+    "lookAgainBy" TEXT,
+    "lookAgainAfter" BIGINT,
+    "lookedAgainAt" TIMESTAMPTZ(3),
+    "lookAgainResult" TEXT,
+    "lookAgainFound" INTEGER,
+    "filledAt" TIMESTAMPTZ(3),
+
+    CONSTRAINT "tally_number_gaps_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "tally_opening_bill_runs" (
+    "id" UUID NOT NULL,
+    "companyId" TEXT NOT NULL,
+    "mode" "TallyMode" NOT NULL,
+    "epoch" INTEGER NOT NULL,
+    "state" TEXT NOT NULL,
+    "requestId" UUID,
+    "askedBy" TEXT NOT NULL,
+    "askedAt" TIMESTAMPTZ(3) NOT NULL,
+    "asks" INTEGER NOT NULL DEFAULT 1,
+    "rows" INTEGER NOT NULL DEFAULT 0,
+    "skipped" INTEGER NOT NULL DEFAULT 0,
+    "released" INTEGER NOT NULL DEFAULT 0,
+    "doneAt" TIMESTAMPTZ(3),
+    "error" TEXT,
+
+    CONSTRAINT "tally_opening_bill_runs_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "tally_opening_bills" (
+    "companyId" TEXT NOT NULL,
+    "mode" "TallyMode" NOT NULL,
+    "epoch" INTEGER NOT NULL,
+    "ledger" TEXT NOT NULL,
+    "name" TEXT NOT NULL,
+    "billDate" DATE,
+    "closing" DECIMAL(18,2) NOT NULL,
+    "runId" UUID NOT NULL,
+    "readAt" TIMESTAMPTZ(3) NOT NULL,
+
+    CONSTRAINT "tally_opening_bills_pkey" PRIMARY KEY ("companyId","mode","epoch","ledger","name")
+);
+
+-- CreateTable
+CREATE TABLE "tally_master_links" (
+    "companyId" TEXT NOT NULL,
+    "mode" "TallyMode" NOT NULL,
+    "ref" TEXT NOT NULL,
+    "guid" TEXT NOT NULL,
+    "masterId" BIGINT,
+    "name" TEXT NOT NULL,
+    "linkedBy" TEXT NOT NULL,
+    "linkedAt" TIMESTAMPTZ(3) NOT NULL,
+
+    CONSTRAINT "tally_master_links_pkey" PRIMARY KEY ("companyId","mode","ref")
+);
+
+-- CreateTable
 CREATE TABLE "tally_master_names" (
     "companyId" TEXT NOT NULL,
     "type" TEXT NOT NULL,
     "name" TEXT NOT NULL,
     "parent" TEXT,
     "decimals" INTEGER,
-    "runId" TEXT NOT NULL,
+    "runId" UUID NOT NULL,
     "seenAt" TIMESTAMPTZ(3) NOT NULL,
+    "guid" TEXT,
 
     CONSTRAINT "tally_master_names_pkey" PRIMARY KEY ("companyId","type","name")
 );
@@ -197,7 +297,8 @@ CREATE TABLE "tally_voucher_types" (
     "parent" TEXT,
     "series" JSONB NOT NULL,
     "unsafe" TEXT,
-    "runId" TEXT NOT NULL,
+    "active" BOOLEAN NOT NULL DEFAULT true,
+    "runId" UUID NOT NULL,
     "seenAt" TIMESTAMPTZ(3) NOT NULL,
 
     CONSTRAINT "tally_voucher_types_pkey" PRIMARY KEY ("companyId","nameKey")
@@ -205,7 +306,7 @@ CREATE TABLE "tally_voucher_types" (
 
 -- CreateTable
 CREATE TABLE "tally_jobs" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "mode" "TallyMode" NOT NULL,
     "seq" BIGSERIAL NOT NULL,
@@ -213,7 +314,7 @@ CREATE TABLE "tally_jobs" (
     "kind" "TallyJobKind" NOT NULL,
     "action" "TallyAction" NOT NULL,
     "lane" "TallyLane" NOT NULL,
-    "docId" TEXT NOT NULL,
+    "docId" UUID NOT NULL,
     "docNo" TEXT NOT NULL,
     "docDate" DATE NOT NULL,
     "docAt" TIMESTAMPTZ(3) NOT NULL,
@@ -237,6 +338,8 @@ CREATE TABLE "tally_jobs" (
     "stopsSeen" INTEGER NOT NULL DEFAULT 0,
     "lostReplies" INTEGER NOT NULL DEFAULT 0,
     "lookupBy" TEXT,
+    "numberFirst" BOOLEAN NOT NULL DEFAULT false,
+    "cancelSentAt" TIMESTAMPTZ(3),
     "errorCode" TEXT,
     "errorText" TEXT,
     "problem" JSONB,
@@ -248,6 +351,9 @@ CREATE TABLE "tally_jobs" (
     "movedTries" INTEGER NOT NULL DEFAULT 0,
     "witness" JSONB,
     "tallyGuid" TEXT,
+    "tallyNumber" TEXT,
+    "numberedAt" TIMESTAMPTZ(3),
+    "billName" TEXT,
     "overTally" JSONB,
     "resolvedNote" TEXT,
     "masterCheck" JSONB,
@@ -257,7 +363,7 @@ CREATE TABLE "tally_jobs" (
     "step" "TallyStep",
     "sendNow" BOOLEAN NOT NULL DEFAULT false,
     "leasedBy" TEXT,
-    "attemptId" TEXT,
+    "attemptId" UUID,
     "leasedAt" TIMESTAMPTZ(3),
     "leaseExpiresAt" TIMESTAMPTZ(3),
     "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -266,22 +372,24 @@ CREATE TABLE "tally_jobs" (
     "notCheckedSince" TIMESTAMPTZ(3),
     "writeBack" TEXT,
     "writeBackNote" TEXT,
+    "outcomeState" TEXT,
+    "outcomeAt" TIMESTAMPTZ(3),
 
     CONSTRAINT "tally_jobs_pkey" PRIMARY KEY ("id")
 );
 
 -- CreateTable
 CREATE TABLE "tally_attempts" (
-    "id" TEXT NOT NULL,
-    "jobId" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "jobId" UUID NOT NULL,
     "at" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "outcome" TEXT NOT NULL,
     "code" TEXT,
     "text" TEXT NOT NULL,
     "by" TEXT,
     "step" "TallyStep",
-    "attemptId" TEXT,
-    "clientId" TEXT,
+    "attemptId" UUID,
+    "clientId" UUID,
     "ms" INTEGER,
 
     CONSTRAINT "tally_attempts_pkey" PRIMARY KEY ("id")
@@ -289,7 +397,7 @@ CREATE TABLE "tally_attempts" (
 
 -- CreateTable
 CREATE TABLE "tally_voucher_links" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "mode" "TallyMode" NOT NULL,
     "epoch" INTEGER NOT NULL DEFAULT 0,
@@ -311,18 +419,19 @@ CREATE TABLE "tally_voucher_links" (
     "cancelled" BOOLEAN NOT NULL DEFAULT false,
     "deleted" BOOLEAN NOT NULL DEFAULT false,
     "lastReadAt" TIMESTAMPTZ(3) NOT NULL,
+    "readBackAlterId" BIGINT,
 
     CONSTRAINT "tally_voucher_links_pkey" PRIMARY KEY ("id")
 );
 
 -- CreateTable
 CREATE TABLE "tally_differences" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "mode" "TallyMode" NOT NULL,
     "kind" "TallyDifferenceKind" NOT NULL,
     "state" "TallyDifferenceState" NOT NULL DEFAULT 'OPEN',
-    "voucherLinkId" TEXT NOT NULL,
+    "voucherLinkId" UUID NOT NULL,
     "jobRef" TEXT,
     "docNo" TEXT,
     "voucherType" TEXT NOT NULL,
@@ -335,7 +444,7 @@ CREATE TABLE "tally_differences" (
     "cause" TEXT,
     "statutory" JSONB,
     "agreed" JSONB,
-    "waitingJobId" TEXT,
+    "waitingJobId" UUID,
     "refusedReason" TEXT,
     "bringIn" JSONB,
     "bringInUntil" TIMESTAMPTZ(3),
@@ -349,7 +458,7 @@ CREATE TABLE "tally_differences" (
 
 -- CreateTable
 CREATE TABLE "tally_nightly_runs" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "mode" "TallyMode" NOT NULL,
     "state" TEXT NOT NULL,
@@ -383,7 +492,7 @@ CREATE TABLE "tally_scan_states" (
     "sweepFrom" TIMESTAMPTZ(3),
     "sweepKind" "TallyJobKind",
     "sweepAfterAt" TIMESTAMPTZ(3),
-    "sweepAfterId" TEXT,
+    "sweepAfterId" UUID,
     "sweepDoneAt" TIMESTAMPTZ(3),
     "sweepNow" BOOLEAN NOT NULL DEFAULT false,
     "scheduledDoneDay" TEXT,
@@ -391,6 +500,17 @@ CREATE TABLE "tally_scan_states" (
     "updatedAt" TIMESTAMPTZ(3) NOT NULL,
 
     CONSTRAINT "tally_scan_states_pkey" PRIMARY KEY ("companyId","mode")
+);
+
+-- CreateTable
+CREATE TABLE "tally_alert_states" (
+    "companyId" TEXT NOT NULL,
+    "alert" TEXT NOT NULL,
+    "seenSince" TIMESTAMPTZ(3),
+    "raisedAt" TIMESTAMPTZ(3),
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL,
+
+    CONSTRAINT "tally_alert_states_pkey" PRIMARY KEY ("companyId","alert")
 );
 
 -- CreateTable
@@ -408,7 +528,7 @@ CREATE TABLE "series_expected" (
 
 -- CreateTable
 CREATE TABLE "tally_read_requests" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "mode" "TallyMode" NOT NULL,
     "epoch" INTEGER NOT NULL DEFAULT 0,
@@ -417,12 +537,12 @@ CREATE TABLE "tally_read_requests" (
     "reason" TEXT NOT NULL,
     "priority" "TallyReadPriority" NOT NULL DEFAULT 'HEAVY',
     "inBudget" BOOLEAN NOT NULL DEFAULT false,
-    "runId" TEXT,
-    "cursorId" TEXT,
+    "runId" UUID,
+    "cursorId" UUID,
     "state" "TallyReadState" NOT NULL DEFAULT 'PENDING',
     "leasedBy" TEXT,
     "leasedAt" TIMESTAMPTZ(3),
-    "exportId" TEXT,
+    "exportId" UUID,
     "parts" INTEGER,
     "ms" INTEGER,
     "attempts" INTEGER NOT NULL DEFAULT 0,
@@ -437,13 +557,35 @@ CREATE TABLE "tally_read_requests" (
 );
 
 -- CreateTable
+CREATE TABLE "tally_read_templates" (
+    "mode" "TallyMode" NOT NULL,
+    "kind" "TallyReadKind" NOT NULL,
+    "growsWithBooks" BOOLEAN NOT NULL DEFAULT false,
+    "costClass" "TallyCostClass" NOT NULL DEFAULT 'HEAVY',
+    "samples" INTEGER[] DEFAULT ARRAY[]::INTEGER[],
+    "lastMs" INTEGER,
+    "lastAt" TIMESTAMPTZ(3),
+    "p95Ms" INTEGER,
+    "runs" INTEGER NOT NULL DEFAULT 0,
+    "suspect" BOOLEAN NOT NULL DEFAULT false,
+    "suspectAt" TIMESTAMPTZ(3),
+    "suspectReason" TEXT,
+    "suspectRequestId" UUID,
+    "releasedBy" TEXT,
+    "releasedAt" TIMESTAMPTZ(3),
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL,
+
+    CONSTRAINT "tally_read_templates_pkey" PRIMARY KEY ("mode","kind")
+);
+
+-- CreateTable
 CREATE TABLE "tally_uploads" (
-    "id" TEXT NOT NULL,
-    "requestId" TEXT NOT NULL,
+    "id" UUID NOT NULL,
+    "requestId" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "part" INTEGER NOT NULL,
     "parts" INTEGER NOT NULL,
-    "exportId" TEXT,
+    "exportId" UUID,
     "bytes" INTEGER NOT NULL,
     "sha256" TEXT NOT NULL,
     "body" TEXT,
@@ -456,7 +598,7 @@ CREATE TABLE "tally_uploads" (
 
 -- CreateTable
 CREATE TABLE "tally_pull_cursors" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "mode" "TallyMode" NOT NULL,
     "epoch" INTEGER NOT NULL,
@@ -466,7 +608,7 @@ CREATE TABLE "tally_pull_cursors" (
     "position" BIGINT NOT NULL DEFAULT 0,
     "page" BIGINT NOT NULL DEFAULT 0,
     "upper" BIGINT,
-    "runId" TEXT,
+    "runId" UUID,
     "rows" INTEGER NOT NULL DEFAULT 0,
     "skipped" INTEGER NOT NULL DEFAULT 0,
     "lastMs" INTEGER,
@@ -486,12 +628,12 @@ CREATE TABLE "tally_pull_cursors" (
 
 -- CreateTable
 CREATE TABLE "tally_listing_rows" (
-    "runId" TEXT NOT NULL,
+    "runId" UUID NOT NULL,
     "masterId" BIGINT NOT NULL,
     "companyId" TEXT NOT NULL,
     "mode" "TallyMode" NOT NULL,
     "epoch" INTEGER NOT NULL,
-    "requestId" TEXT NOT NULL,
+    "requestId" UUID NOT NULL,
     "alterId" BIGINT NOT NULL,
     "guid" TEXT,
     "remoteId" TEXT,
@@ -514,9 +656,9 @@ CREATE TABLE "tally_wanted_bodies" (
     "epoch" INTEGER NOT NULL,
     "masterId" BIGINT NOT NULL,
     "alterId" BIGINT NOT NULL,
-    "requestId" TEXT,
+    "requestId" UUID,
     "reason" TEXT NOT NULL,
-    "runId" TEXT,
+    "runId" UUID,
     "createdAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "tally_wanted_bodies_pkey" PRIMARY KEY ("companyId","mode","epoch","masterId")
@@ -530,6 +672,39 @@ CREATE TABLE "tally_own_changes" (
     "alterId" BIGINT NOT NULL,
 
     CONSTRAINT "tally_own_changes_pkey" PRIMARY KEY ("companyId","mode","epoch","alterId")
+);
+
+-- CreateTable
+CREATE TABLE "tally_own_master_changes" (
+    "companyId" TEXT NOT NULL,
+    "mode" "TallyMode" NOT NULL,
+    "epoch" INTEGER NOT NULL,
+    "alterId" BIGINT NOT NULL,
+
+    CONSTRAINT "tally_own_master_changes_pkey" PRIMARY KEY ("companyId","mode","epoch","alterId")
+);
+
+-- CreateTable
+CREATE TABLE "tally_ledger_balances" (
+    "companyId" TEXT NOT NULL,
+    "mode" "TallyMode" NOT NULL,
+    "ledger" TEXT NOT NULL,
+    "kind" TEXT,
+    "subjectId" UUID,
+    "found" BOOLEAN,
+    "guid" TEXT,
+    "parent" TEXT,
+    "opening" DECIMAL(16,2),
+    "closing" DECIMAL(16,2),
+    "app" DECIMAL(16,2),
+    "differs" BOOLEAN NOT NULL DEFAULT false,
+    "dueAt" TIMESTAMPTZ(3),
+    "askedAt" TIMESTAMPTZ(3),
+    "readAt" TIMESTAMPTZ(3),
+    "requestId" UUID,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL,
+
+    CONSTRAINT "tally_ledger_balances_pkey" PRIMARY KEY ("companyId","mode","ledger")
 );
 
 -- CreateTable
@@ -552,11 +727,11 @@ CREATE TABLE "tally_day_totals" (
 
 -- CreateTable
 CREATE TABLE "tally_pending_effects" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "mode" "TallyMode" NOT NULL,
-    "differenceId" TEXT NOT NULL,
-    "voucherLinkId" TEXT NOT NULL,
+    "differenceId" UUID NOT NULL,
+    "voucherLinkId" UUID NOT NULL,
     "kind" "TallyEffectKind" NOT NULL,
     "key" TEXT NOT NULL,
     "amount" DECIMAL(18,2),
@@ -570,7 +745,7 @@ CREATE TABLE "tally_pending_effects" (
 
 -- CreateTable
 CREATE TABLE "tally_audit_logs" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "companyId" TEXT NOT NULL,
     "action" TEXT NOT NULL,
     "actorId" TEXT NOT NULL,
@@ -584,7 +759,7 @@ CREATE TABLE "tally_audit_logs" (
 
 -- CreateTable
 CREATE TABLE "outbox_events" (
-    "id" TEXT NOT NULL,
+    "id" UUID NOT NULL,
     "seq" BIGSERIAL NOT NULL,
     "topic" TEXT NOT NULL,
     "key" TEXT NOT NULL,
@@ -600,11 +775,38 @@ CREATE TABLE "outbox_events" (
     CONSTRAINT "outbox_events_pkey" PRIMARY KEY ("id")
 );
 
+-- CreateTable
+CREATE TABLE "failed_events" (
+    "id" UUID NOT NULL,
+    "groupId" TEXT NOT NULL,
+    "topic" TEXT NOT NULL,
+    "partition" INTEGER NOT NULL,
+    "kafkaOffset" TEXT NOT NULL,
+    "key" TEXT,
+    "headers" JSONB NOT NULL DEFAULT '{}',
+    "payload" TEXT,
+    "kind" "FailedEventKind" NOT NULL,
+    "errorCode" TEXT,
+    "error" TEXT NOT NULL,
+    "attempts" INTEGER NOT NULL DEFAULT 0,
+    "status" "FailedEventStatus" NOT NULL DEFAULT 'PARKED',
+    "parkedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "resolvedAt" TIMESTAMPTZ(3),
+    "resolvedBy" TEXT,
+    "note" TEXT,
+    "updatedAt" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "failed_events_pkey" PRIMARY KEY ("id")
+);
+
 -- CreateIndex
 CREATE INDEX "tally_connections_clientId_status_idx" ON "tally_connections"("clientId", "status");
 
 -- CreateIndex
 CREATE INDEX "tally_connections_companyId_status_idx" ON "tally_connections"("companyId", "status");
+
+-- CreateIndex
+CREATE INDEX "tally_connections_companyId_createdAt_id_idx" ON "tally_connections"("companyId", "createdAt" DESC, "id" DESC);
 
 -- CreateIndex
 CREATE INDEX "tally_name_overrides_companyId_tallyName_idx" ON "tally_name_overrides"("companyId", "tallyName");
@@ -625,7 +827,31 @@ CREATE INDEX "tally_name_overrides_subject_id_trgm" ON "tally_name_overrides" US
 CREATE UNIQUE INDEX "tally_name_overrides_companyId_subjectKind_subjectId_key" ON "tally_name_overrides"("companyId", "subjectKind", "subjectId");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "tally_master_links_companyId_mode_guid_key" ON "tally_master_links"("companyId", "mode", "guid");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "tally_number_gaps_hole_key" ON "tally_number_gaps"("companyId", "mode", "epoch", "voucherType", "fy", "pattern", "fromNo");
+
+-- CreateIndex
+CREATE INDEX "tally_number_gaps_list" ON "tally_number_gaps"("companyId", "mode", "epoch", "foundAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE UNIQUE INDEX "tally_opening_bill_runs_companyId_mode_epoch_key" ON "tally_opening_bill_runs"("companyId", "mode", "epoch");
+
+-- CreateIndex
+CREATE INDEX "tally_opening_bill_runs_requestId_idx" ON "tally_opening_bill_runs"("requestId");
+
+-- CreateIndex
 CREATE INDEX "tally_master_names_companyId_seenAt_idx" ON "tally_master_names"("companyId", "seenAt");
+
+-- CreateIndex
+CREATE INDEX "tally_master_names_companyId_type_guid_idx" ON "tally_master_names"("companyId", "type", "guid");
+
+-- CreateIndex
+CREATE INDEX "tally_ledger_balances_companyId_mode_dueAt_ledger_idx" ON "tally_ledger_balances"("companyId", "mode", "dueAt", "ledger");
+
+-- CreateIndex
+CREATE INDEX "tally_ledger_balances_companyId_mode_differs_ledger_idx" ON "tally_ledger_balances"("companyId", "mode", "differs", "ledger");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "tally_jobs_seq_key" ON "tally_jobs"("seq");
@@ -655,6 +881,9 @@ CREATE INDEX "tally_jobs_companyId_mode_seriesKey_seriesFy_seriesNo_idx" ON "tal
 CREATE INDEX "tally_jobs_companyId_mode_docDate_seq_idx" ON "tally_jobs"("companyId", "mode", "docDate", "seq");
 
 -- CreateIndex
+CREATE INDEX "tally_jobs_companyId_mode_state_docDate_seq_idx" ON "tally_jobs"("companyId", "mode", "state", "docDate", "seq");
+
+-- CreateIndex
 CREATE INDEX "tally_jobs_companyId_mode_tallyEpoch_tallyMasterId_idx" ON "tally_jobs"("companyId", "mode", "tallyEpoch", "tallyMasterId");
 
 -- CreateIndex
@@ -665,9 +894,6 @@ CREATE INDEX "tally_jobs_companyId_mode_syncedAt_idx" ON "tally_jobs"("companyId
 
 -- CreateIndex
 CREATE INDEX "tally_jobs_state_leaseExpiresAt_idx" ON "tally_jobs"("state", "leaseExpiresAt");
-
--- CreateIndex
-CREATE INDEX "tally_jobs_writeBack_idx" ON "tally_jobs"("writeBack");
 
 -- CreateIndex
 CREATE INDEX "tally_jobs_doc_no_trgm" ON "tally_jobs" USING GIN ("docNo" gin_trgm_ops);
@@ -689,6 +915,9 @@ CREATE INDEX "tally_voucher_links_companyId_mode_remoteId_idx" ON "tally_voucher
 
 -- CreateIndex
 CREATE INDEX "tally_voucher_links_companyId_mode_epoch_date_id_idx" ON "tally_voucher_links"("companyId", "mode", "epoch", "date", "id");
+
+-- CreateIndex
+CREATE INDEX "tally_voucher_links_parsed_idx" ON "tally_voucher_links" USING GIN ("parsed" jsonb_path_ops);
 
 -- CreateIndex
 CREATE INDEX "tally_voucher_links_companyId_mode_epoch_alterId_idx" ON "tally_voucher_links"("companyId", "mode", "epoch", "alterId");
@@ -787,7 +1016,13 @@ CREATE UNIQUE INDEX "outbox_events_seq_key" ON "outbox_events"("seq");
 CREATE INDEX "outbox_events_publishedAt_nextAttemptAt_idx" ON "outbox_events"("publishedAt", "nextAttemptAt");
 
 -- CreateIndex
-CREATE INDEX "outbox_events_topic_key_seq_idx" ON "outbox_events"("topic", "key", "seq");
+CREATE INDEX "failed_events_status_parkedAt_id_idx" ON "failed_events"("status", "parkedAt" DESC, "id" DESC);
+
+-- CreateIndex
+CREATE INDEX "failed_events_groupId_topic_status_idx" ON "failed_events"("groupId", "topic", "status");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "failed_events_groupId_topic_partition_kafkaOffset_key" ON "failed_events"("groupId", "topic", "partition", "kafkaOffset");
 
 -- AddForeignKey
 ALTER TABLE "tally_attempts" ADD CONSTRAINT "tally_attempts_jobId_fkey" FOREIGN KEY ("jobId") REFERENCES "tally_jobs"("id") ON DELETE CASCADE ON UPDATE CASCADE;
@@ -803,7 +1038,11 @@ ALTER TABLE "tally_uploads" ADD CONSTRAINT "tally_uploads_requestId_fkey" FOREIG
 -- ---------------------------------------------------------------------------------------------------------------
 
 CREATE UNIQUE INDEX "tally_connections_one_active_per_company" ON "tally_connections"("companyId") WHERE "status" = 'ACTIVE';
-CREATE UNIQUE INDEX "tally_jobs_one_sending_per_agent" ON "tally_jobs"("leasedBy") WHERE "state" = 'SENDING';
+-- 0.2.0 piece 12, the company pairing guard: two active connections never hold the same Tally company, by its name (Tally compares
+-- names without regard to case) or by its GUID once learned. Pairing and a company change check first; these hold across pods
+CREATE UNIQUE INDEX "tally_connections_one_active_per_tally_name" ON "tally_connections"(lower("tallyCompanyName")) WHERE "status" = 'ACTIVE';
+CREATE UNIQUE INDEX "tally_connections_one_active_per_tally_guid" ON "tally_connections"("tallyCompanyGuid") WHERE "status" = 'ACTIVE' AND "tallyCompanyGuid" IS NOT NULL;
+CREATE UNIQUE INDEX "tally_jobs_one_sending_per_connector" ON "tally_jobs"("leasedBy") WHERE "state" = 'SENDING';
 
 -- One voucher of an epoch carries our reference. One marked deleted has given it up: a re-send after a deletion in Tally has the
 -- same reference and a new master id (P4 3.6.6)
@@ -814,6 +1053,9 @@ CREATE INDEX "tally_voucher_links_post_dated" ON "tally_voucher_links"("companyI
 CREATE INDEX "tally_jobs_stopped" ON "tally_jobs"("companyId", "mode", "seq") WHERE "errorCode" = 'TALLY_STOPPED_ON_IT';
 -- The job a person marked to go next; jobs held before they could be built; the open numbers of a series: the few rows a step looks for
 CREATE INDEX "tally_jobs_send_next" ON "tally_jobs"("companyId", "mode", "lane", "seq") WHERE "state" = 'QUEUED' AND "sendNow";
+-- The invoice lane (0.2.0 step 3): the oldest sale or credit note ready to go, ahead of other work; the number-gap audit's lost replies
+CREATE INDEX "tally_jobs_invoice_next" ON "tally_jobs"("companyId", "mode", "seq") WHERE "state" = 'QUEUED' AND "kind" IN ('SALES', 'CREDIT_NOTE');
+CREATE INDEX "tally_jobs_lost_reply" ON "tally_jobs"("companyId", "mode", "voucherType") WHERE "outcomeUnknown" AND "lane" = 'VOUCHER';
 CREATE INDEX "tally_jobs_unbuilt" ON "tally_jobs"("companyId", "mode", "seq") WHERE "state" = 'HELD' AND "payloadXml" = '' AND "errorCode" IS NULL;
 CREATE INDEX "tally_jobs_open_series" ON "tally_jobs"("companyId", "mode", "seriesKey", "seriesFy", "seriesNo") WHERE "action" = 'CREATE' AND "state" IN ('QUEUED', 'HELD', 'SENDING', 'FAILED', 'DLQ') AND "seriesNo" IS NOT NULL;
 -- What waits for a job (a ledger, a parent, the job before it): looked for after each result, among the waiting ones only
@@ -822,12 +1064,46 @@ CREATE INDEX "tally_jobs_waiting_for" ON "tally_jobs" USING GIN ("dependsOn") WH
 CREATE INDEX "tally_jobs_closed_with_note" ON "tally_jobs"("companyId", "mode", "seq") WHERE "resolvedNote" IS NOT NULL;
 -- Confirmed just before Tally stopped and not read again since: none, or a few
 CREATE INDEX "tally_jobs_not_checked" ON "tally_jobs"("companyId", "mode", "seq") WHERE "notCheckedSince" IS NOT NULL;
+-- 0.2.0 piece 13a: a voucher CANCEL or ALTER whose outcome is due on tally-sync-events (confirmed and not yet published as confirmed, or
+-- refused: with a person, held as changed in Tally, or an ALTER read back different, and nothing published yet). The outcome worker claims
+-- them by it; empty while every outcome is published (outcomes.service.ts OUTCOME_DUE_SQL is the same condition)
+CREATE INDEX "tally_jobs_outcome_due" ON "tally_jobs"("companyId", "mode", "seq") WHERE "lane" = 'VOUCHER' AND "action" IN ('CANCEL', 'ALTER') AND (("state" IN ('SYNCED', 'VERIFIED') AND "outcomeState" IS DISTINCT FROM 'CONFIRMED') OR ("outcomeState" IS NULL AND ("state" = 'DLQ' OR ("state" = 'DRIFT' AND "action" = 'ALTER') OR ("state" = 'HELD' AND "errorCode" = 'CHANGED_IN_TALLY'))));
+-- A voucher in Tally whose number is not told yet, as another voucher of ours had it (outcomes.service.ts releaseNumbers): nearly always empty
+CREATE INDEX "tally_jobs_number_to_tell" ON "tally_jobs"("companyId", "mode", "syncedAt") WHERE "lane" = 'VOUCHER' AND "action" = 'CREATE' AND "origin" = 'APP' AND "voucherNo" IS NULL AND "numberedAt" IS NULL AND "state" IN ('SYNCED', 'VERIFIED', 'DRIFT');
+-- 0.2.0 step 3-3, the circuit breaker: the job that met Tally away (QUEUED with its tries counting, or FAILED until Tally is back). While
+-- one is QUEUED only it is leased for its company; empty while Tally answers
+CREATE INDEX "tally_jobs_away" ON "tally_jobs"("companyId", "mode", "seq") WHERE "errorCode" IN ('TALLY_DOWN', 'COMPANY_NOT_OPEN') AND "state" IN ('QUEUED', 'FAILED') AND "stops" = 0;
+-- 0.2.0 step 3-3: the app's documents waiting for their number from Tally (a voucher create sent, or to be sent, with no VOUCHERNUMBER and
+-- not numbered yet): the "numbers waiting" alert, the console's count and its list. Only the waiting ones, a few at a time
+CREATE INDEX "tally_jobs_numbers_waiting" ON "tally_jobs"("companyId", "mode", "seq") WHERE "lane" = 'VOUCHER' AND "action" = 'CREATE' AND "origin" = 'APP' AND "voucherNo" IS NULL AND "tallyNumber" IS NULL AND "state" IN ('QUEUED', 'HELD', 'SENDING', 'FAILED', 'DLQ');
+-- 0.2.0 step 4-1, date order: the unnumbered voucher creates still to go of each voucher type, by date then sequence. A type Tally numbers
+-- gives its numbers in the order its vouchers arrive, so a later one waits for the first (holdsPage, refreshAfter). DLQ is left out: one
+-- with a person never holds the rest of its type (queue.service.ts DATE_ORDER_STATES is the same list); one with the ERP's series number keeps
+-- series order instead
+CREATE INDEX "tally_jobs_date_order" ON "tally_jobs"("companyId", "mode", "voucherType", "docDate", "seq") WHERE "lane" = 'VOUCHER' AND "action" = 'CREATE' AND "voucherNo" IS NULL AND "seriesNo" IS NULL AND "state" IN ('QUEUED', 'HELD', 'SENDING', 'FAILED');
+-- 0.2.0 step 4-1, v_tally_numbering: the latest voucher of a type read from Tally (by date, then master id), one small range per type
+CREATE INDEX "tally_voucher_links_type_latest" ON "tally_voucher_links"("companyId", "mode", "epoch", lower("voucherType"), "date" DESC, "masterId" DESC) WHERE NOT "deleted" AND "number" IS NOT NULL;
+-- 0.2.0 step 4-4, "Look again" on a number gap: the hole's numbers among the vouchers read from Tally, by type and exact number (a few
+-- index entries per number, never a scan of the series); and who had a number Tally gives again, deleted there or not (numberHolders)
+CREATE INDEX "tally_voucher_links_type_number" ON "tally_voucher_links"("companyId", "mode", "epoch", "voucherType", "number") WHERE "number" IS NOT NULL;
+-- 0.2.0 step 4-4: the number gaps a person asked to be looked at again and not re-audited yet: none, or a few, by the change position asked at
+CREATE INDEX "tally_number_gaps_look_again" ON "tally_number_gaps"("companyId", "mode", "epoch", "lookAgainAfter") WHERE "lookAgainAt" IS NOT NULL AND "lookedAgainAt" IS NULL;
+-- 0.2.0 step 4-4: the receipts and supplier payments held for a bill Tally may lack, released once the opening-bills read shows their bill
+CREATE INDEX "tally_jobs_bill_not_in_tally" ON "tally_jobs"("companyId", "mode", "seq") WHERE "state" = 'DLQ' AND "errorCode" = 'BILL_NOT_IN_TALLY';
 -- The differences whose IRN or e-way bill number is not the app's: few, listed by themselves
 CREATE INDEX "tally_differences_statutory" ON "tally_differences"("companyId", "mode", "foundAt" DESC, "id" DESC) WHERE "cause" IS NOT NULL;
 -- The pull worker's claim: empty while nothing waits
 CREATE INDEX "tally_pull_cursors_claim" ON "tally_pull_cursors"("companyId", "id") WHERE "state" NOT IN ('IDLE', 'WAITING') AND "parkedAt" IS NULL;
 -- The days to count again
 CREATE INDEX "tally_day_totals_dirty" ON "tally_day_totals"("companyId", "mode", "day") WHERE "dirty";
+-- The customer group write-backs still to make, in seq order (GroupWriteBackService.round: "writeBack" = 'PENDING' AND seq > $1
+-- ORDER BY seq LIMIT; 0.2.0 step 5-17, in place of the full ("writeBack") index, which held every job and put the pending ones in
+-- order by a sort): only the alterations waiting to be told are in it
+CREATE INDEX "tally_jobs_write_back_pending_idx" ON "tally_jobs"("seq") WHERE "writeBack" = 'PENDING';
+-- The outbox relay's claim (outbox-relay.service.ts, 0.2.0 step 5-17, as receivables): its "oldest unpublished event of this topic
+-- and key" check on (topic, key, seq), in place of the full index, and its own order on (seq); both hold the unpublished events only
+CREATE INDEX "outbox_events_unpublished_topic_key_seq_idx" ON "outbox_events"("topic", "key", "seq") WHERE "publishedAt" IS NULL;
+CREATE INDEX "outbox_events_unpublished_seq_idx" ON "outbox_events"("seq") WHERE "publishedAt" IS NULL;
 
 -- The database runs in UTC (P9, choice-doc plans/DATES-AND-TIME.md section 12): now() and any cast are predictable, and no
 -- conversion ever leans on a session's zone. Needs the database owner, which the migration role is

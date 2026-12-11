@@ -1,0 +1,31 @@
+<!-- 0.2.0 step 3-1 T0, 6 Dec 2026: TallyPrime 7.2 (Educational) on CHOICE TRADE LINKS, test vouchers of Rs 1 dated 2 Dec 2026, deleted after.
+     Reduced to the elements tally-sync reads; the stock item masked; the ledger names are the test ledgers and Tally defaults. -->
+<ENVELOPE>
+ <HEADER>
+  <VERSION>1</VERSION>
+  <STATUS>1</STATUS>
+ </HEADER>
+ <BODY>
+  <DATA>
+   <IMPORTRESULT>
+    <CREATED>1</CREATED>
+    <ALTERED>0</ALTERED>
+    <DELETED>0</DELETED>
+    <LASTVCHID>291423</LASTVCHID>
+    <LASTMID>0</LASTMID>
+    <COMBINED>0</COMBINED>
+    <IGNORED>0</IGNORED>
+    <ERRORS>0</ERRORS>
+    <CANCELLED>0</CANCELLED>
+    <EXCEPTIONS>0</EXCEPTIONS>
+   </IMPORTRESULT>
+  </DATA>
+  <DESC>
+   <CMPINFOEX>
+    <IDINFO>
+     <LASTCREATEDVCHID>291423</LASTCREATEDVCHID>
+    </IDINFO>
+   </CMPINFOEX>
+  </DESC>
+ </BODY>
+</ENVELOPE>

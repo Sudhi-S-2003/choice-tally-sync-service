@@ -1,0 +1,53 @@
+# Runs this service's tests (npm test: the exercise suites, with a throwaway PostgreSQL 18) on Node 26.
+# Starts on every branch push and pull request; the publish workflow calls it too, so no image is built from a tag whose
+# tests fail. The database suites (test:*-db) need PostgreSQL and are run by hand (choice-doc operations/DEPLOYMENT-AND-RELEASES.md).
+
+name: Tests
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: npm test on Node 26
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The same image as the local checks (operations/DEPLOYMENT-AND-RELEASES.md), with OpenSSL added below for Prisma
+    container: node:26-bookworm-slim
+    # tally-sync's exercise suite makes and drops its own databases (test/db.ts) on a throwaway PostgreSQL 18, as staging runs
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      SYNC_TEST_ADMIN_URL: postgresql://postgres:postgres@postgres:5432/postgres
+    steps:
+      - name: Add OpenSSL for Prisma
+        run: apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
+
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install
+        run: npm ci
+
+      - name: Generate the Prisma client
+        run: npx prisma generate
+
+      - name: Test
+        run: npm test

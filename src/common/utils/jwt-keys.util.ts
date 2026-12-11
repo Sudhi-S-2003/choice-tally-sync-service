@@ -24,6 +24,12 @@ export const SERVICE_TOKEN_SIGNERS = {
   'tally-sync-service': { current: 'SERVICE_JWT_PUBLIC_KEY_TALLY', previous: 'SERVICE_JWT_PUBLIC_KEY_TALLY_PREVIOUS' },
   // Its own pair, apart from the user-token pair: staff security mail (reset codes) to notification-email-service
   'auth-staff-service': { current: 'SERVICE_JWT_PUBLIC_KEY_AUTH', previous: 'SERVICE_JWT_PUBLIC_KEY_AUTH_PREVIOUS' },
+  // The owners of printed documents (0.2.0 D2-48), each its own pair: they call document-render-service, which draws the PDF
+  'compliance-einvoice-service': { current: 'SERVICE_JWT_PUBLIC_KEY_COMPLIANCE', previous: 'SERVICE_JWT_PUBLIC_KEY_COMPLIANCE_PREVIOUS' },
+  'customer-receivables-service': { current: 'SERVICE_JWT_PUBLIC_KEY_RECEIVABLES', previous: 'SERVICE_JWT_PUBLIC_KEY_RECEIVABLES_PREVIOUS' },
+  'inventory-godown-service': { current: 'SERVICE_JWT_PUBLIC_KEY_INVENTORY', previous: 'SERVICE_JWT_PUBLIC_KEY_INVENTORY_PREVIOUS' },
+  'procurement-payables-service': { current: 'SERVICE_JWT_PUBLIC_KEY_PROCUREMENT', previous: 'SERVICE_JWT_PUBLIC_KEY_PROCUREMENT_PREVIOUS' },
+  'logistics-dispatch-service': { current: 'SERVICE_JWT_PUBLIC_KEY_LOGISTICS', previous: 'SERVICE_JWT_PUBLIC_KEY_LOGISTICS_PREVIOUS' },
 } as const;
 export type ServiceTokenSigner = keyof typeof SERVICE_TOKEN_SIGNERS;
 export const SERVICE_SUBJECT_PREFIX = 'svc:';

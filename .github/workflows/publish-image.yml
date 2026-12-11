@@ -1,5 +1,6 @@
 # Builds this service's Docker image and publishes it to GitHub Container Registry.
 # Runs only when a tag is pushed. Branch pushes and pull requests do not start it.
+# It runs the tests first (ci.yml) and refuses a tag that does not match the version in package.json.
 #
 # GitHub runs this file only from the root of a repository, so this service folder must be its own repository.
 # Tagging 0.0.1 publishes version 0.0.1. Tagging v0.0.1 publishes both 0.0.1 and v0.0.1.
@@ -19,8 +20,13 @@ env:
   IMAGE_NAME: choice-tally-sync-service
 
 jobs:
+  test:
+    name: Tests
+    uses: ./.github/workflows/ci.yml
+
   publish:
     name: Build and publish
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -31,6 +37,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # A tag publishes that version only from a package.json that says it, so the image, the logs and /status agree
+      - name: Check the tag matches package.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(jq -r .version package.json)"
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::Tag $TAG does not match the version in package.json ($version)"
+            exit 1
+          fi
 
       # Registry names must be lowercase, and the GitHub account name is not
       - name: Work out the image name

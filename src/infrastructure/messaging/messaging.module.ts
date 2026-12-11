@@ -1,8 +1,11 @@
 import { Global, Module } from '@nestjs/common';
 import { KafkaConsumerService } from './kafka-consumer.service';
+import { ParkedEventsController } from './parked-events.controller';
+import { ParkedEventsService } from './parked-events.service';
 import { KafkaProducerService } from './kafka-producer.service';
 import { OutboxRelayService } from './outbox-relay.service';
 import { OutboxService } from './outbox.service';
+import { ParkAlertsWiring } from './park-alerts.wiring';
 
 /**
  * The house outbox (AGENT.md 3.8): this service publishes its alerts on system-job-events. It consumes the owners' document events
@@ -10,7 +13,8 @@ import { OutboxService } from './outbox.service';
  */
 @Global()
 @Module({
-  providers: [KafkaProducerService, KafkaConsumerService, OutboxService, OutboxRelayService],
+  controllers: [ParkedEventsController],
+  providers: [KafkaProducerService, KafkaConsumerService, ParkedEventsService, OutboxService, OutboxRelayService, ParkAlertsWiring],
   exports: [OutboxService, KafkaConsumerService],
 })
 export class MessagingModule {}

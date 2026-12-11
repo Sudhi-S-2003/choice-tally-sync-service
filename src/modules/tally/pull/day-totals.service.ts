@@ -5,6 +5,7 @@ import { parsedOf } from '../console/presenters';
 import { round2, round3 } from '../domain/calc';
 import { effectOf } from '../domain/reconcile';
 import { ParsedVoucher } from '../domain/xml';
+import { NIL_UUID } from '../../../common/utils/uuidv7.util';
 
 type Db = Prisma.TransactionClient;
 type Conn = Pick<TallyConnection, 'companyId' | 'mode' | 'epoch'>;
@@ -71,7 +72,7 @@ export class DayTotalsService {
       if (page.length < JOBS_PAGE) break;
       afterSeq = BigInt(page[page.length - 1].seq);
     }
-    let afterId = '';
+    let afterId = NIL_UUID;
     for (;;) {
       const page = await this.dayLinks(db, conn, day, afterId);
       for (const l of page) if (!l.deleted && !l.cancelled && !l.mark) add('tally', l.parsed as unknown as ParsedVoucher);
@@ -93,7 +94,7 @@ export class DayTotalsService {
   private dayLinks(db: Db, conn: Conn, day: string, afterId: string) {
     return db.$queryRaw<{ id: string; parsed: unknown; deleted: boolean; cancelled: boolean; mark: string | null }[]>`/* day-links */
       SELECT l.id, l.parsed, l.deleted, l.cancelled, l.mark FROM tally_voucher_links l
-       WHERE (l."companyId", l.mode, l.epoch, l.date, l.id) > (${conn.companyId}, ${conn.mode}::"TallyMode", ${conn.epoch}::int, ${day}::date, ${afterId})
+       WHERE (l."companyId", l.mode, l.epoch, l.date, l.id) > (${conn.companyId}, ${conn.mode}::"TallyMode", ${conn.epoch}::int, ${day}::date, ${afterId}::uuid)
          AND (l."companyId", l.mode, l.epoch, l.date) <= (${conn.companyId}, ${conn.mode}::"TallyMode", ${conn.epoch}::int, ${day}::date)
        ORDER BY l."companyId", l.mode, l.epoch, l.date, l.id LIMIT ${LINKS_PAGE}::int`;
   }

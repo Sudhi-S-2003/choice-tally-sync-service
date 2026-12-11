@@ -4,13 +4,35 @@ import type { ProblemSubject, TallyErrorCode, TallyJobKind, TallyJobState, Tally
 
 /** Something a person must fix before this document can go to Tally. Never blocks the document itself. */
 export class TallyProblem extends Error {
-  constructor(public code: TallyErrorCode, message: string, public subject: ProblemSubject | null = null) {
+  constructor(public code: TallyErrorCode, message: string, public subject: ProblemSubject | null = null, public masterRef: string | null = null) {
     super(message);
   }
 }
 
 /** The document cannot be built yet, and is not wrong: a receipt whose invoice does not exist yet. The job waits. */
 export class TallyWait extends Error {}
+
+/**
+ * Whether Tally numbers this voucher type itself is not known: the type is not in the voucher types read from Tally (0.2.0 step 3-1,
+ * D2-51's safest option). The job is held (VOUCHER_TYPE_NOT_READ), using no tries, until the types are read: a Manual type would
+ * otherwise land with no number.
+ */
+export class TypeNotRead extends TallyWait {
+  constructor(public voucherType: string) {
+    super(`Waits for Tally's voucher types to be read: whether Tally numbers "${voucherType}" itself, or takes the app's number, is not known yet, so it is not sent (a Manual type would otherwise land with no number). It goes by itself once the types are read.`);
+  }
+}
+
+/**
+ * Why a job waits whose voucher type Tally lists as not active (0.2.0 step 5-6, VOUCHER_TYPE_INACTIVE): Tally would refuse the voucher,
+ * so it is not sent, and goes by itself once a types read shows the type active again.
+ */
+export function inactiveTypeText(voucherType: string): string {
+  return `Waits: the voucher type "${voucherType}" is not active in Tally (Activate this voucher type: No), so Tally would refuse it. Ask accounts to activate it in Tally, or correct the voucher type in the Tally mapping; it goes by itself after the next read of Tally's voucher types (each night, or Read Tally's lists again on the setup).`;
+}
+
+/** The Tally sync screen's warning for a mapped voucher type not active in Tally (0.2.0 step 5-6), with or without a job waiting. */
+export const INACTIVE_TYPE_WHY = 'Not active in Tally (Activate this voucher type: No): its documents wait and are not sent. Ask accounts to activate it in Tally, or correct the mapping.';
 
 /** A job in one of these no longer blocks anything waiting for it. */
 export const DONE_STATES: TallyJobState[] = ['SYNCED', 'VERIFIED', 'DRIFT', 'RESOLVED', 'SUPERSEDED'];
@@ -32,7 +54,6 @@ export const CONFIRMED_STATES: TallyJobState[] = ['SYNCED', 'VERIFIED', 'DRIFT']
 
 /** Waiting to reach Tally: what the "not yet in Tally" count shows. */
 export const PENDING_STATES: TallyJobState[] = ['QUEUED', 'HELD', 'SENDING', 'FAILED', 'DLQ'];
-export const isPending = (state: TallyJobState) => PENDING_STATES.includes(state);
 
 /** A difference still waiting for a person: open, or half brought in (Stage 3). Counted and shown as open. */
 export const OPEN_DIFFERENCE_STATES = ['OPEN', 'BRINGING_IN'] as ('OPEN' | 'BRINGING_IN')[];
@@ -49,27 +70,27 @@ export const isDownCode = (code: string | null | undefined) => !!code && (DOWN_C
 /** Away as a whole: what failed only for this goes back in line when Tally is there again. Never a step that got no answer from a Tally that is there */
 export const AWAY_CODES: TallyErrorCode[] = ['TALLY_DOWN', 'COMPANY_NOT_OPEN'];
 
-/** Pre-flight: never reaches Tally. */
-export const PREFLIGHT_CODES: TallyErrorCode[] = ['NO_TALLY_NAME', 'UNKNOWN_UNIT', 'AMOUNT_MISMATCH', 'BUILD_FAILED'];
+/**
+ * A stop, a change found in Tally, or a voucher type not read yet (0.2.0 step 3-1) holds the job itself: nothing releases it but what
+ * the code says (a person's step; for the type, the next types read, queue.service.ts typesRead).
+ */
+export const KEPT_HOLDS: TallyErrorCode[] = ['TALLY_STOPPED_ON_IT', 'CHANGED_IN_TALLY', 'VOUCHER_TYPE_NOT_READ'];
 
-/** A stop, a change found in Tally, or an unsafe voucher type holds the job itself: nothing releases it but what the code says. */
-export const KEPT_HOLDS: TallyErrorCode[] = ['TALLY_STOPPED_ON_IT', 'CHANGED_IN_TALLY'];
-
-/** A lease that ran out because the agent was gone is looked up and goes on at most this often, then a person (P4 4.2). */
+/** A lease that ran out because the connector was gone is looked up and goes on at most this often, then a person (P4 4.2). */
 export const MAX_LOST_REPLIES = 2;
-/** Two stops of one agent's Tally inside this: nothing is leased and nothing read until a person resumes (P4 4.3). */
+/** Two stops of one connector's Tally inside this: nothing is leased and nothing read until a person resumes (P4 4.3). */
 export const STOP_WINDOW_MS = 30 * 60 * 1000;
 export const STOPS_TO_BREAK = 2;
 export const KEEP_STOPS = 5;
 /** What was confirmed this long before Tally restarted is read back again before anything new is sent (P4 4.4). */
 export const RECHECK_BEFORE_MS = 10 * 60 * 1000;
-/** Counters not heard for this long were silent: the first ones after it are treated as a restart. The agent sends them every minute. */
+/** Counters not heard for this long were silent: the first ones after it are treated as a restart. The connector sends them every minute. */
 export const SILENCE_MS = 3 * 60 * 1000;
 
 /** A read Tally was away for, or whose answer was an error, is asked again not sooner than this; at once when Tally is back. */
 export const READ_PAUSE_MS = 60 * 1000;
 
-/** The agent's word that it can ask for known vouchers beside the one looked up (hello tally.kinds), to see whether the open period shows its date. */
+/** The connector's word that it can ask for known vouchers beside the one looked up (hello tally.kinds), to see whether the open period shows its date. */
 export const WITNESS = 'WITNESS';
 /** Known vouchers asked for on each side of a date. */
 export const WITNESSES_A_SIDE = 2;
@@ -97,7 +118,7 @@ export const FULL_WINDOW = 100;
 /** Whole vouchers asked for in one read (P4 3.6.3). */
 export const BODIES_PER_READ = 50;
 /** A voucher type with more rows than this is listed month by month (P4 6.1). */
-export const TILE_ROWS = 10_000;
+export const TILE_ROWS = 2_000;
 
 /** The office hours of the Tally PC on the business zone's clock: "09:00-20:00". Outside them a scan is free to run. */
 export function officeHours(spec: string | undefined): { from: string; to: string } {
@@ -109,49 +130,66 @@ export const MAX_ATTEMPTS = 5;
 /** 2, 4, 8, 16 seconds (demo connector.ts retryLater: 2^attempts). */
 export const backoffSeconds = (attempts: number) => 2 ** attempts;
 
-/** A step not reported within this is a lost reply (agent protocol section 8). */
+/** A step not reported within this is a lost reply (connector protocol section 8). */
 export const LEASE_SECONDS = 120;
-/** The agent's long poll, at most. */
+/** The connector's long poll, at most. */
 export const MAX_WAIT_SECONDS = 25;
-/** An agent counts as connected when it said hello within this. */
-export const AGENT_ALIVE_MS = 2 * 60 * 1000;
-/** Read requests are leased for this long. */
+/** A connector counts as connected when it said hello within this. */
+export const CONNECTOR_ALIVE_MS = 2 * 60 * 1000;
+/** Read requests are leased for this long, from when something of their hand-out last arrived (read-templates.ts handoutMoved). */
 export const READ_LEASE_SECONDS = 600;
 
 export const MASTER_KINDS: TallyJobKind[] = ['LEDGER_CUSTOMER', 'LEDGER_SUPPLIER', 'STOCK_ITEM', 'WM_ITEM'];
 export const isMaster = (k: TallyJobKind) => MASTER_KINDS.includes(k);
 export const laneOf = (k: TallyJobKind): TallyLane => (isMaster(k) ? 'MASTER' : 'VOUCHER');
-export const refOf = (kind: TallyJobKind, docId: string) => `${kind}:${docId}`;
+/** The invoice lane (0.2.0 step 3): sales and credit notes wait for their number from Tally, so they are sent before other work. */
+export const INVOICE_KINDS: TallyJobKind[] = ['SALES', 'CREDIT_NOTE'];
+/** What every ERP reference starts with (D2-38): it names the source, so it is never taken for Tally's own GUID in REMOTEID. */
+export const ERP_REF_PREFIX = 'choice-erp:';
+
+/**
+ * The ERP reference of a document or master (D2-38, 0.2.0 step 3): `choice-erp:<company>:<KIND>:<ERP id>`, the owners' views'
+ * erp_ref formula exactly. It is the job's ref and, for a voucher, the REMOTEID sent to Tally and read back as $RemoteGUID. One
+ * credit note is two vouchers (CREDIT_NOTE and CN_REFUND), so two references.
+ */
+export const refOf = (companyId: string, kind: TallyJobKind, docId: string) => `${ERP_REF_PREFIX}${companyId}:${kind}:${docId}`;
 
 export const ALL_KINDS: TallyJobKind[] = [
   'LEDGER_CUSTOMER', 'LEDGER_SUPPLIER', 'STOCK_ITEM', 'WM_ITEM', 'SALES', 'RECEIPT', 'PURCHASE', 'SUPPLIER_PAYMENT',
   'CREDIT_NOTE', 'CN_REFUND', 'STOCK_TRANSFER', 'STOCK_DOC', 'PETTY_CASH', 'CASH_TO_MD', 'CONTRA',
 ];
 
-/** `<KIND>:<id>` into its parts, or null when the kind is unknown. */
-export function parseRef(ref: string): { kind: TallyJobKind; docId: string } | null {
-  const i = ref.indexOf(':');
-  if (i <= 0) return null;
-  const kind = ref.slice(0, i) as TallyJobKind;
-  const docId = ref.slice(i + 1);
-  return ALL_KINDS.includes(kind) && docId ? { kind, docId } : null;
+/**
+ * An ERP reference into its parts, or null: one that does not start with `choice-erp:`, names another company than `companyId`
+ * (a mix of the two books, D2-2), or an unknown kind. The document id is everything after the kind.
+ */
+export function parseRef(ref: string, companyId: string): { companyId: string; kind: TallyJobKind; docId: string } | null {
+  if (!ref.startsWith(ERP_REF_PREFIX)) return null;
+  const rest = ref.slice(ERP_REF_PREFIX.length);
+  const a = rest.indexOf(':');
+  if (a <= 0 || rest.slice(0, a) !== companyId) return null;
+  const b = rest.indexOf(':', a + 1);
+  if (b < 0) return null;
+  const kind = rest.slice(a + 1, b) as TallyJobKind;
+  const docId = rest.slice(b + 1);
+  return ALL_KINDS.includes(kind) && docId ? { companyId, kind, docId } : null;
 }
 
 /**
- * A parent with no job yet is kept in dependsOn as `wait:<KIND>:<docId>:<label>` until its job exists, then replaced by
- * that job's id. The plan's rule (section 3): a missing parent means held, never sent.
+ * A parent with no job yet is kept in dependsOn as `wait:<ERP reference>:<label>` until its job exists, then replaced by
+ * that job's id. The plan's rule (section 3): a missing parent means held, never sent. The document id holds no colon.
  */
 export const WAIT_PREFIX = 'wait:';
 export const waitEntry = (ref: string, label: string) => `${WAIT_PREFIX}${ref}:${label}`;
-export function parseWait(entry: string): { ref: string; label: string } | null {
+export function parseWait(entry: string, companyId: string): { ref: string; label: string } | null {
   if (!entry.startsWith(WAIT_PREFIX)) return null;
   const rest = entry.slice(WAIT_PREFIX.length);
-  const parsed = parseRef(rest);
+  const parsed = parseRef(rest, companyId);
   if (!parsed) return null;
   const sep = parsed.docId.indexOf(':');
   if (sep < 0) return { ref: rest, label: rest };
   const docId = parsed.docId.slice(0, sep);
-  return { ref: `${parsed.kind}:${docId}`, label: parsed.docId.slice(sep + 1) };
+  return { ref: refOf(companyId, parsed.kind, docId), label: parsed.docId.slice(sep + 1) };
 }
 
 /**

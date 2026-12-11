@@ -1,5 +1,5 @@
-// Reading what Tally said, as the agent passed it on unchanged (agent protocol section 5): an import's reply, and an export
-// (a lookup or a read-back). The agent never interprets Tally; this does. Pure: no I/O.
+// Reading what Tally said, as the connector passed it on unchanged (connector protocol section 5): an import's reply, and an export
+// (a lookup or a read-back). The connector never interprets Tally; this does. Pure: no I/O.
 // Tally's own error wording is matched loosely, and the fake Tally's (ported from the demo's simulator.ts) too. Whether real
 // TallyPrime says exactly these words is a Stage 2 test (plan section 7): anything unrecognised is TALLY_ERROR, for a person.
 import { decode, findAll, num, parseVoucherNode, parseXml, ParsedVoucher, val, XmlNode } from './xml';
@@ -9,9 +9,14 @@ import type { TallyErrorCode } from './types';
 
 export interface TallyIds { masterId: number | null; alterId: number | null; guid: string | null }
 
+/**
+ * An import's reply. `exceptions` is Tally's EXCEPTIONS count, apart from its ERRORS (0.2.0 3-2): above 0 Tally may have kept a
+ * half-made voucher hidden from normal collections (TALLY-DATA-CHECK test 8), and a refused duplicate number answers it too (F3), so
+ * such a reply is never a plain refusal nor a plain success: code TALLY_EXCEPTION, and the voucher is looked up.
+ */
 export type ImportReply =
-  | { ok: true; outcome: 'CREATED' | 'ALTERED' | 'CANCELLED'; ids: TallyIds }
-  | { ok: false; code: TallyErrorCode; text: string; name: string | null; noReason?: boolean };
+  | { ok: true; outcome: 'CREATED' | 'ALTERED' | 'CANCELLED'; ids: TallyIds; exceptions: 0 }
+  | { ok: false; code: TallyErrorCode; text: string; name: string | null; noReason?: boolean; exceptions: number; /** With a data exception: Tally said it lacks this ledger or item (`name`). */ missing?: 'UNKNOWN_LEDGER' | 'UNKNOWN_ITEM' };
 
 const MAX_TEXT = 500;
 
@@ -42,29 +47,57 @@ export function classifyTallyError(text: string): { code: TallyErrorCode; name: 
 
 /** An import's reply: created, altered or cancelled with Tally's ids, or the error sorted into a code. */
 export function readImportReply(reply: string | null | undefined): ImportReply {
-  if (!reply || !reply.trim()) return { ok: false, code: 'TALLY_ERROR', text: 'Tally sent an empty reply.', name: null };
+  if (!reply || !reply.trim()) return { ok: false, code: 'TALLY_ERROR', text: 'Tally sent an empty reply.', name: null, exceptions: 0 };
   let root: XmlNode;
   try {
     root = parseXml(reply);
   } catch {
-    return { ok: false, code: 'TALLY_ERROR', text: 'Tally’s reply could not be read.', name: null };
+    return { ok: false, code: 'TALLY_ERROR', text: 'Tally’s reply could not be read.', name: null, exceptions: 0 };
   }
   const lineErrors = findAll(root, 'LINEERROR').map((n) => n.text).filter(Boolean);
   if (root.tag === 'LINEERROR' && root.text) lineErrors.push(root.text);
-  const errors = count(root, 'ERRORS') + count(root, 'EXCEPTIONS');
-  // A refused duplicate number answers EXCEPTIONS 1 and no line error (fault F3): who holds the number is asked for next
-  if (errors > 0 && !lineErrors.length) return { ok: false, code: 'TALLY_ERROR', text: 'Tally refused it without a reason.', name: null, noReason: true };
+  const errors = count(root, 'ERRORS');
+  const exceptions = count(root, 'EXCEPTIONS');
+  // A data exception, with or without Tally's words (they can mislead: "Voucher date is missing" for a date the period refuses),
+  // and whatever it says it created: never a plain refusal, never a plain success (0.2.0 3-2)
+  if (exceptions > 0) {
+    const words = lineErrors.length ? maskDigits(lineErrors.join(' ').slice(0, MAX_TEXT)) : null;
+    // TallyPrime answers a voucher naming a ledger or item it lacks this way too (16 Dec 2026, round trip point 16): which one is kept
+    const c = classifyTallyError(lineErrors.join(' ').slice(0, MAX_TEXT));
+    const missing = c.name && (c.code === 'UNKNOWN_LEDGER' || c.code === 'UNKNOWN_ITEM') ? { missing: c.code } : {};
+    return { ok: false, code: 'TALLY_EXCEPTION', text: words ? `Tally answered with a data exception: ${words}` : 'Tally answered with a data exception.', name: missing.missing ? c.name : null, exceptions, ...missing };
+  }
+  // ERRORS and no line error: who holds the number is asked for next, as for a refused duplicate number (fault F3)
+  if (errors > 0 && !lineErrors.length) return { ok: false, code: 'TALLY_ERROR', text: 'Tally refused it without a reason.', name: null, noReason: true, exceptions: 0 };
   if (lineErrors.length) {
     const text = lineErrors.join(' ').slice(0, MAX_TEXT);
     const c = classifyTallyError(text);
     // Tally's words can name a bank's ledger, account number and all: what is kept and shown has its last four digits
-    return { ok: false, code: c.code, text: maskDigits(text), name: c.name };
+    return { ok: false, code: c.code, text: maskDigits(text), name: c.name, exceptions: 0 };
   }
   const ids: TallyIds = { masterId: idOf(firstText(root, 'LASTVCHID')) ?? idOf(firstText(root, 'LASTMID')), alterId: idOf(firstText(root, 'ALTERID')), guid: firstText(root, 'GUID') };
-  if (count(root, 'CANCELLED') > 0) return { ok: true, outcome: 'CANCELLED', ids };
-  if (count(root, 'CREATED') > 0) return { ok: true, outcome: 'CREATED', ids };
-  if (count(root, 'ALTERED') > 0 || count(root, 'COMBINED') > 0) return { ok: true, outcome: 'ALTERED', ids };
-  return { ok: false, code: 'TALLY_ERROR', text: 'Tally answered without creating, altering or cancelling anything.', name: null };
+  if (count(root, 'CANCELLED') > 0) return { ok: true, outcome: 'CANCELLED', ids, exceptions: 0 };
+  if (count(root, 'CREATED') > 0) return { ok: true, outcome: 'CREATED', ids, exceptions: 0 };
+  if (count(root, 'ALTERED') > 0 || count(root, 'COMBINED') > 0) return { ok: true, outcome: 'ALTERED', ids, exceptions: 0 };
+  return { ok: false, code: 'TALLY_ERROR', text: 'Tally answered without creating, altering or cancelling anything.', name: null, exceptions: 0 };
+}
+
+/**
+ * A refusal that changed nothing in Tally (0.2.0 piece 12a, F-c): a reply Tally wrote, with an error, and no voucher created, altered,
+ * cancelled or combined. Only then is a cancellation known not to have reached the voucher. An empty or unreadable reply proves nothing,
+ * and neither does a data exception (EXCEPTIONS): Tally may have kept what it was sent, hidden (0.2.0 3-2).
+ */
+export function refusedCleanly(reply: string | null | undefined): boolean {
+  if (!reply || !reply.trim()) return false;
+  let root: XmlNode;
+  try {
+    root = parseXml(reply);
+  } catch {
+    return false;
+  }
+  if (count(root, 'EXCEPTIONS') > 0) return false;
+  const errors = count(root, 'ERRORS') + findAll(root, 'LINEERROR').length + (root.tag === 'LINEERROR' ? 1 : 0);
+  return errors > 0 && ['CREATED', 'ALTERED', 'CANCELLED', 'COMBINED'].every((n) => count(root, n) === 0);
 }
 
 /** One of Tally's marks that keep a voucher out of its books, or out of them until its date (P4 5.7). */

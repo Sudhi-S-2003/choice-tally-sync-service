@@ -8,6 +8,7 @@ import { MessagingModule } from './infrastructure/messaging/messaging.module';
 import { ReadersModule } from './infrastructure/readers/readers.module';
 import { HealthModule } from './modules/health/health.module';
 import { TallyModule } from './modules/tally/tally.module';
+import { ExitAfterShutdown } from './infrastructure/shutdown/exit-after-shutdown.service';
 
 @Module({
   imports: [
@@ -21,5 +22,7 @@ import { TallyModule } from './modules/tally/tally.module';
     TallyModule,
     HealthModule,
   ],
+  // Ends the process once shutdown has run, if a library still holds it open (0.2.0 piece 11a)
+  providers: [ExitAfterShutdown],
 })
 export class AppModule {}

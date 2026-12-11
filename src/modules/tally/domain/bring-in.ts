@@ -47,8 +47,6 @@ export interface BringInLookup {
   item(stockItem: string): Promise<{ itemId: string; godownId: string; name: string } | null>;
   bank(ledger: string): { id: string; name: string } | null;
   head(ledger: string): { id: string; name: string } | null;
-  /** A voucher type's parent in Tally (the voucher types last read), or null when it is not known. Absent: none is followed. */
-  voucherTypeParent?(name: string): Promise<string | null>;
 }
 
 export const STOCK_IN_PATH = '/inventory/tally-bring-in/stock-in';
@@ -160,17 +158,25 @@ async function creditNote(p: ParsedVoucher, look: BringInLookup): Promise<BringI
   const c = await customerOf(look, p.party);
   const party = partyLine(p, p.party);
   const agst = party?.bills.find((b) => b.type === 'Agst Ref');
-  // The demo's note takes at least one line ("Add at least one line"): refused in words, not the owner's 400
+  // 0.2.0 D2-52: a note set against no invoice is a note without reference, a financial note with no item lines and no GST: Tally's
+  // total, nothing else. Item lines with no invoice are refused in words: goods and GST go back only against their invoice
+  if (!agst) {
+    if (p.stock.length) refuse('This credit note in Tally has item lines but is set against no invoice. The app takes goods and GST back only against their invoice: set it against the invoice in Tally, or make it a financial note with no items, or resolve this with a note.');
+    return {
+      kind: 'CREDIT_NOTE',
+      steps: [{ step: 'credit-note', owner: 'customer', path: '/receivables/credit-notes/tally-bring-in', main: true, body: { customerId: c.id, cnNo: number, invoiceNo: null, lines: [], tallyTotal: round2(party?.amount ?? 0) } }],
+    };
+  }
+  // A note against an invoice takes at least one line, as the demo ("Add at least one line"): refused in words, not the owner's 400
   if (!p.stock.length) refuse('This credit note in Tally has no item lines. Add at least one line in Tally, or resolve this with a note.');
   const lines = [];
   for (const s of p.stock) {
     const it = await itemOf(look, s.item);
-    if (agst) lines.push({ itemId: it.itemId, qty: round3(s.qty) });
-    else lines.push(s.qty ? { itemId: it.itemId, qty: round3(s.qty), rate: sellingRate(s, round3(s.qty)) } : { itemId: it.itemId, value: round2(Math.abs(s.amount)) });
+    lines.push({ itemId: it.itemId, qty: round3(s.qty) });
   }
   return {
     kind: 'CREDIT_NOTE',
-    steps: [{ step: 'credit-note', owner: 'customer', path: '/receivables/credit-notes/tally-bring-in', main: true, body: { customerId: c.id, cnNo: number, invoiceNo: agst?.name ?? null, lines, tallyTotal: round2(party?.amount ?? 0) } }],
+    steps: [{ step: 'credit-note', owner: 'customer', path: '/receivables/credit-notes/tally-bring-in', main: true, body: { customerId: c.id, cnNo: number, invoiceNo: agst.name, lines, tallyTotal: round2(party?.amount ?? 0) } }],
   };
 }
 
@@ -229,16 +235,17 @@ async function stockJournal(p: ParsedVoucher, look: BringInLookup): Promise<Brin
  * here, before any owner is called: an unknown party, product, bank or head refuses at once.
  */
 export async function planBringIn(p: ParsedVoucher, masterId: number, m: MappingData, look: BringInLookup): Promise<BringInPlan> {
-  const what = await kindOf(p.voucherType, m, look);
-  switch (what?.kind) {
-    case 'SALES': return sale(p, what.channel ?? refuse(`"${p.voucherType}" is a sales type that is not under one of the app's sales types, so the app cannot tell whether the sale is institutional, retail or Lulu. Resolve this with a note.`), look);
+  const why = noDocumentReason(p.voucherType, m.voucherTypes);
+  if (why) refuse(why);
+  const what = kindOf(p.voucherType, m.voucherTypes)!;
+  switch (what.kind) {
+    case 'SALES': return sale(p, what.channel!, look);
     case 'RECEIPT': return receipt(p, look);
     case 'PURCHASE': return bill(p, masterId, look);
     case 'CREDIT_NOTE': return creditNote(p, look);
     case 'PAYMENT': return payment(p, look);
     case 'CONTRA': return contra(p, look);
     case 'STOCK_JOURNAL': return stockJournal(p, look);
-    default: return refuse(`The app has no document for a "${p.voucherType}" voucher. Resolve this with a note.`);
   }
 }
 
@@ -247,35 +254,36 @@ const BASE_TYPES: Record<string, TypeKind> = {
   sales: 'SALES', receipt: 'RECEIPT', purchase: 'PURCHASE', 'credit note': 'CREDIT_NOTE', payment: 'PAYMENT', contra: 'CONTRA', 'stock journal': 'STOCK_JOURNAL',
 };
 type TypeKind = 'SALES' | 'RECEIPT' | 'PURCHASE' | 'CREDIT_NOTE' | 'PAYMENT' | 'CONTRA' | 'STOCK_JOURNAL';
-/** A type's parents followed at most this far: Tally nests a type under another, and a loop is never followed. */
-const MAX_TYPE_DEPTH = 5;
 const sameType = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
 
 /**
- * What a voucher is, by its type (D-N7, S1-16). The app's own types first, the type itself then each parent in turn: entries typed
- * in Tally use types of their own (and their own prefixes, so they never take an app number), made under the app's types or under
- * Tally's base ones; such an entry is brought in by what it is, with every check of its kind as for the app's own type. A sale's
- * channel comes only from one of the app's three sales types: under Tally's plain Sales it is null, and refused in words.
+ * What a voucher is, by its type alone (0.2.0 step 5-6, D2-57): one of the types in this company's Tally mapping, whatever its case,
+ * or a type named exactly as one of Tally's own base types (a sale there has no channel, so it is refused in words). A type of Tally's
+ * own made under another is no longer told by its parent (D-N7 as built in 0.1.0): on the client's books every sales type, a proforma,
+ * the counter sales and a service bill too, sits under the renamed institutional type, and "Credit Note - Purchase" under Credit
+ * Note, so following the parent would bring a proforma in as an institutional sale and a purchase return as a customer's note
+ * (TALLY-DATA-CHECK 6l). Those stay in Tally, raised as entered only there with the reason (noDocumentReason); mapping them type by
+ * type is the next version's (step 6, D2-13).
  */
-export async function kindOf(type: string, m: MappingData, look: Pick<BringInLookup, 'voucherTypeParent'>): Promise<{ kind: TypeKind; channel: Channel | null } | null> {
-  const t = m.voucherTypes;
-  const mapped = (name: string): { kind: TypeKind; channel: Channel | null } | null => {
-    if (sameType(name, t.salesInstitutional)) return { kind: 'SALES', channel: 'INSTITUTIONAL' };
-    if (sameType(name, t.salesRetail)) return { kind: 'SALES', channel: 'RETAIL' };
-    if (sameType(name, t.salesLulu)) return { kind: 'SALES', channel: 'LULU' };
-    const other = ([['RECEIPT', t.receipt], ['PURCHASE', t.purchase], ['CREDIT_NOTE', t.creditNote], ['PAYMENT', t.payment], ['CONTRA', t.contra], ['STOCK_JOURNAL', t.stockJournal]] as const).find(([, n]) => sameType(name, n));
-    return other ? { kind: other[0], channel: null } : null;
-  };
-  const seen = new Set<string>();
-  let name: string | null = type;
-  for (let depth = 0; name && depth <= MAX_TYPE_DEPTH && !seen.has(name.toLowerCase()); depth++) {
-    const hit = mapped(name);
-    if (hit) return hit;
-    seen.add(name.toLowerCase());
-    const base = BASE_TYPES[name.trim().toLowerCase()];
-    if (base) return { kind: base, channel: null };
-    name = look.voucherTypeParent ? await look.voucherTypeParent(name) : null;
-  }
+export function kindOf(type: string, t: MappingData['voucherTypes']): { kind: TypeKind; channel: Channel | null } | null {
+  if (sameType(type, t.salesInstitutional)) return { kind: 'SALES', channel: 'INSTITUTIONAL' };
+  if (sameType(type, t.salesRetail)) return { kind: 'SALES', channel: 'RETAIL' };
+  if (sameType(type, t.salesLulu)) return { kind: 'SALES', channel: 'LULU' };
+  const other = ([['RECEIPT', t.receipt], ['PURCHASE', t.purchase], ['CREDIT_NOTE', t.creditNote], ['PAYMENT', t.payment], ['CONTRA', t.contra], ['STOCK_JOURNAL', t.stockJournal]] as const).find(([, n]) => sameType(type, n));
+  if (other) return { kind: other[0], channel: null };
+  const base = BASE_TYPES[type.trim().toLowerCase()];
+  return base ? { kind: base, channel: null } : null;
+}
+
+/**
+ * Why an entry typed in Tally cannot be brought in by its voucher type alone, in plain words, or null when its type can (0.2.0 step
+ * 5-6). Kept on the difference the moment it is raised (refusedReason), so the Tally sync screen says it before anyone clicks, and the
+ * same words refuse Bring in. The entry stays in Tally; nothing of it is lost: it is counted as entered only in Tally every night.
+ */
+export function noDocumentReason(type: string, t: MappingData['voucherTypes']): string | null {
+  const what = kindOf(type, t);
+  if (!what) return `The app has no document for a "${type}" voucher: 0.2.0 sends and brings in only the voucher types in this company's Tally mapping, so it stays in Tally only. Check it there, then resolve it with a note.`;
+  if (what.kind === 'SALES' && !what.channel) return `"${type}" is Tally's own sales type, not one of the app's three, so the app cannot tell whether the sale is institutional, retail or Lulu. It stays in Tally only: resolve it with a note.`;
   return null;
 }
 

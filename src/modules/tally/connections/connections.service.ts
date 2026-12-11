@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma, TallyConnection } from '@prisma/client';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
-import { AGENT_ALIVE_MS } from '../domain/rules';
+import { CONNECTOR_ALIVE_MS } from '../domain/rules';
 import { hiddenText, stillHidden } from '../pull/period';
 import type { TallyMode } from '../domain/types';
 
@@ -21,17 +21,17 @@ export class ConnectionsService {
     return (conn?.mode as TallyMode) ?? 'SIMULATED';
   }
 
-  agentAlive(conn: TallyConnection | null, now = new Date()): boolean {
-    return !!conn?.clientId && !!conn.lastHelloAt && now.getTime() - conn.lastHelloAt.getTime() <= AGENT_ALIVE_MS;
+  connectorAlive(conn: TallyConnection | null, now = new Date()): boolean {
+    return !!conn?.clientId && !!conn.lastHelloAt && now.getTime() - conn.lastHelloAt.getTime() <= CONNECTOR_ALIVE_MS;
   }
 
   healthText(conn: TallyConnection | null, now = new Date()): string | null {
     if (!conn) return 'No connection is paired for this company.';
     if (conn.breakerAt) return conn.breakerReason ?? 'Tally stopped twice in half an hour: nothing is sent or read until someone resumes it.';
     if (conn.heldCode) return conn.heldReason ?? 'Nothing is sent for this company until someone releases it.';
-    if (!this.agentAlive(conn, now)) return 'No agent connected.';
-    // Whether it is closed or stuck is the agent's to say, in its own words
-    if (!conn.tallyReachable) return conn.tallyVersion ? `Tally does not answer. ${conn.tallyVersion}.` : 'Tally does not answer on the server PC.';
+    if (!this.connectorAlive(conn, now)) return 'No connector connected.';
+    // Whether it is closed or stuck is the connector's to say, in its own words (hello tally.trouble, 0.2.0 3-2)
+    if (!conn.tallyReachable) return conn.tallyTroubleText ? `Tally does not answer. ${conn.tallyTroubleText}.` : 'Tally does not answer on the server PC.';
     if (conn.recheckSince) return 'Tally stopped, restarted or fell silent: what it holds is checked before anything is sent.';
     if (conn.wrongCompany) return `Tally has another company loaded, not ${conn.tallyCompanyName}.`;
     if (!conn.companyOpen) return `${conn.tallyCompanyName} is not open in Tally.`;

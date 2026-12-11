@@ -1,0 +1,27 @@
+<!-- 0.2.0 step 5-5 T0, 9 Dec 2026: TallyPrime 7.2 (Educational) on the owner's local copy of the production books, read only (nothing written).
+     Reduced to the elements tally-sync reads and the shape TallyPrime wrote them in (MASTERID and ALTERID with a space before the number, the
+     NAME attribute beside LANGUAGENAME.LIST); client names, ids and amounts masked; group names are Tally defaults. TALLY-DATA-CHECK 6k. -->
+<ENVELOPE>
+ <HEADER>
+  <VERSION>1</VERSION>
+  <STATUS>1</STATUS>
+ </HEADER>
+ <BODY>
+  <DATA>
+   <COLLECTION>
+    <UNIT NAME="Nos" RESERVEDNAME="">
+     <GUID>fdf6aa3e-a8ad-4f35-a0a0-0d4092966cd1-00000011</GUID>
+     <ALTERID> 17</ALTERID>
+     <MASTERID> 17</MASTERID>
+     <DECIMALPLACES> 0</DECIMALPLACES>
+    </UNIT>
+    <UNIT NAME="Kg" RESERVEDNAME="">
+     <GUID>fdf6aa3e-a8ad-4f35-a0a0-0d4092966cd1-00000012</GUID>
+     <ALTERID> 18</ALTERID>
+     <MASTERID> 18</MASTERID>
+     <DECIMALPLACES> 3</DECIMALPLACES>
+    </UNIT>
+   </COLLECTION>
+  </DATA>
+ </BODY>
+</ENVELOPE>

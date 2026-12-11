@@ -1,6 +1,7 @@
 import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import { Pool, PoolClient, types } from 'pg';
 import { ERROR_CODES } from '../../common/constants/business.constants';
+import { noRowForNonUuid } from '../../common/utils/uuidv7.util';
 
 // The pg-reader pattern (P9, choice-doc plans/DATES-AND-TIME.md section 12):
 // - DATE (1082) columns are business dates: kept as YYYY-MM-DD text, never a Date, which would pick up a zone;
@@ -49,7 +50,7 @@ export function createReadPool(logger: Logger, options: ReadPoolOptions): Pool {
   });
   statementLimitOf.set(pool, options.statementTimeoutMs);
   pool.on('error', (err) => logger.error(`Read pool error: ${err.message}`));
-  return pool;
+  return noRowForNonUuid(pool, logger);
 }
 
 const logger = new Logger('ContractViewReader');

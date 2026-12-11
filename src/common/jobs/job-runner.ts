@@ -305,7 +305,7 @@ export class JobRunner {
       const made: string[] = [];
       for (const { spec, endKey, cursors } of prepared) {
         const created = await tx.$queryRawUnsafe<{ id: string }[]>(
-          `INSERT INTO job_runs (id, job, "runKey", status, "startedAt", rows) VALUES ($1, $2, $3, 'RUNNING', now(), 0)
+          `INSERT INTO job_runs (id, job, "runKey", status, "startedAt", rows) VALUES ($1::uuid, $2, $3, 'RUNNING', now(), 0)
            ON CONFLICT (job, "runKey") DO NOTHING RETURNING id`,
           uuidv7(),
           this.job,
@@ -315,10 +315,10 @@ export class JobRunner {
         const runId = created[0].id;
         made.push(spec.runKey);
         if (spec.kind === 'chunks') {
-          await tx.$executeRawUnsafe(`INSERT INTO job_frontier ("runId", "nextKey", "endKey", exhausted) VALUES ($1, '', $2, $3)`, runId, endKey, endKey === null);
+          await tx.$executeRawUnsafe(`INSERT INTO job_frontier ("runId", "nextKey", "endKey", exhausted) VALUES ($1::uuid, '', $2, $3)`, runId, endKey, endKey === null);
         } else {
           for (let partition = 0; partition < cursors.length; partition++) {
-            await tx.$executeRawUnsafe(`INSERT INTO job_cursors ("runId", partition, cursor, rows, done, attempts) VALUES ($1, $2, $3::jsonb, 0, false, 0)`, runId, partition, JSON.stringify(cursors[partition]));
+            await tx.$executeRawUnsafe(`INSERT INTO job_cursors ("runId", partition, cursor, rows, done, attempts) VALUES ($1::uuid, $2, $3::jsonb, 0, false, 0)`, runId, partition, JSON.stringify(cursors[partition]));
           }
         }
       }
@@ -438,7 +438,7 @@ export class JobRunner {
       const outcome = await this.transaction(async (tx) => {
         const [row] = await tx.$queryRawUnsafe<{ partition: number; cursor: any }[]>(
           `SELECT partition, cursor FROM job_cursors
-           WHERE "runId" = $1 AND done = false AND "parkedAt" IS NULL AND NOT (partition = ANY($2::int[]))
+           WHERE "runId" = $1::uuid AND done = false AND "parkedAt" IS NULL AND NOT (partition = ANY($2::int[]))
            ORDER BY partition LIMIT 1 FOR UPDATE SKIP LOCKED`,
           run.id,
           [...skipped],
@@ -448,7 +448,7 @@ export class JobRunner {
         const result = await spec.step(tx, row.cursor, this.chunkSize, row.partition);
         const done = !spec.continuous && !!result.done;
         await tx.$executeRawUnsafe(
-          `UPDATE job_cursors SET cursor = $3::jsonb, rows = rows + $4, done = $5, attempts = 0, "lastErrorCode" = NULL WHERE "runId" = $1 AND partition = $2`,
+          `UPDATE job_cursors SET cursor = $3::jsonb, rows = rows + $4, done = $5, attempts = 0, "lastErrorCode" = NULL WHERE "runId" = $1::uuid AND partition = $2`,
           run.id,
           row.partition,
           JSON.stringify(result.cursor),
@@ -492,23 +492,23 @@ export class JobRunner {
   async makeChunk(runId: string, spec: ChunkRunSpec, afterInsert?: () => void): Promise<'made' | 'exhausted'> {
     return this.transaction(async (tx) => {
       const [frontier] = await tx.$queryRawUnsafe<{ nextKey: string; endKey: string | null; exhausted: boolean }[]>(
-        `SELECT "nextKey", "endKey", exhausted FROM job_frontier WHERE "runId" = $1 FOR UPDATE`,
+        `SELECT "nextKey", "endKey", exhausted FROM job_frontier WHERE "runId" = $1::uuid FOR UPDATE`,
         runId,
       );
       if (!frontier || frontier.exhausted || frontier.endKey === null) return 'exhausted' as const;
       const keys = await spec.keysAfter(frontier.nextKey, frontier.endKey, this.chunkSize);
       if (!keys.length) {
-        await tx.$executeRawUnsafe(`UPDATE job_frontier SET exhausted = true WHERE "runId" = $1`, runId);
+        await tx.$executeRawUnsafe(`UPDATE job_frontier SET exhausted = true WHERE "runId" = $1::uuid`, runId);
         return 'exhausted' as const;
       }
       await tx.$executeRawUnsafe(
-        `INSERT INTO job_chunks ("runId", "startKey", "endKey", status, rows, attempts) VALUES ($1, $2, $3, 'PENDING', 0, 0) ON CONFLICT ("runId", "startKey") DO NOTHING`,
+        `INSERT INTO job_chunks ("runId", "startKey", "endKey", status, rows, attempts) VALUES ($1::uuid, $2, $3, 'PENDING', 0, 0) ON CONFLICT ("runId", "startKey") DO NOTHING`,
         runId,
         keys[0],
         keys[keys.length - 1],
       );
       afterInsert?.();
-      await tx.$executeRawUnsafe(`UPDATE job_frontier SET "nextKey" = $2, exhausted = $3 WHERE "runId" = $1`, runId, keys[keys.length - 1], keys.length < this.chunkSize);
+      await tx.$executeRawUnsafe(`UPDATE job_frontier SET "nextKey" = $2, exhausted = $3 WHERE "runId" = $1::uuid`, runId, keys[keys.length - 1], keys.length < this.chunkSize);
       return 'made' as const;
     });
   }
@@ -521,7 +521,7 @@ export class JobRunner {
       return await this.transaction(async (tx) => {
         const [chunk] = await tx.$queryRawUnsafe<{ startKey: string; endKey: string }[]>(
           `SELECT "startKey", "endKey" FROM job_chunks
-           WHERE "runId" = $1 AND status = 'PENDING' AND NOT ("startKey" = ANY($2::text[]))
+           WHERE "runId" = $1::uuid AND status = 'PENDING' AND NOT ("startKey" = ANY($2::text[]))
            ORDER BY "startKey" LIMIT 1 FOR UPDATE SKIP LOCKED`,
           run.id,
           [...skipped],
@@ -529,7 +529,7 @@ export class JobRunner {
         if (!chunk) return 'none' as const;
         claimed = chunk.startKey;
         const rows = await spec.work(tx, chunk.startKey, chunk.endKey);
-        await tx.$executeRawUnsafe(`UPDATE job_chunks SET status = 'DONE', rows = $3, attempts = 0, "lastErrorCode" = NULL WHERE "runId" = $1 AND "startKey" = $2`, run.id, chunk.startKey, rows);
+        await tx.$executeRawUnsafe(`UPDATE job_chunks SET status = 'DONE', rows = $3, attempts = 0, "lastErrorCode" = NULL WHERE "runId" = $1::uuid AND "startKey" = $2`, run.id, chunk.startKey, rows);
         return 'worked' as const;
       });
     } catch (err) {
@@ -561,7 +561,7 @@ export class JobRunner {
               `UPDATE job_chunks SET attempts = attempts + 1, "lastErrorCode" = $3,
                  status = CASE WHEN attempts + 1 >= $4 THEN 'PARKED' ELSE status END,
                  "parkedAt" = CASE WHEN attempts + 1 >= $4 THEN now() ELSE "parkedAt" END
-               WHERE "runId" = $1 AND "startKey" = $2 AND status = 'PENDING'
+               WHERE "runId" = $1::uuid AND "startKey" = $2 AND status = 'PENDING'
                RETURNING attempts, status = 'PARKED' AS parked`,
               run.id,
               key,
@@ -571,7 +571,7 @@ export class JobRunner {
           : this.db.$queryRawUnsafe<{ attempts: number; parked: boolean }[]>(
               `UPDATE job_cursors SET attempts = attempts + 1, "lastErrorCode" = $3,
                  "parkedAt" = CASE WHEN attempts + 1 >= $4 THEN now() ELSE "parkedAt" END
-               WHERE "runId" = $1 AND partition = $2 AND "parkedAt" IS NULL
+               WHERE "runId" = $1::uuid AND partition = $2 AND "parkedAt" IS NULL
                RETURNING attempts, "parkedAt" IS NOT NULL AS parked`,
               run.id,
               key,
@@ -644,8 +644,8 @@ export class JobRunner {
             await this.options.onPark?.(park, tx);
             await tx.$executeRawUnsafe(
               kind === 'cursor'
-                ? `UPDATE job_cursors SET "alertedAt" = now() WHERE "runId" = $1 AND partition = $2`
-                : `UPDATE job_chunks SET "alertedAt" = now() WHERE "runId" = $1 AND "startKey" = $2`,
+                ? `UPDATE job_cursors SET "alertedAt" = now() WHERE "runId" = $1::uuid AND partition = $2`
+                : `UPDATE job_chunks SET "alertedAt" = now() WHERE "runId" = $1::uuid AND "startKey" = $2`,
               row.runId,
               row.key,
             );
@@ -685,13 +685,13 @@ export class JobRunner {
         const [cursors, chunks, frontier, parkedChunks] = await this.connections.run(() =>
           Promise.all([
             this.db.$queryRawUnsafe<{ partition: number; cursor: any; rows: number; done: boolean; attempts: number; lastErrorCode: string | null; parkedAt: Date | null; alertedAt: Date | null }[]>(
-              `SELECT partition, cursor, rows, done, attempts, "lastErrorCode", "parkedAt", "alertedAt" FROM job_cursors WHERE "runId" = $1 ORDER BY partition`,
+              `SELECT partition, cursor, rows, done, attempts, "lastErrorCode", "parkedAt", "alertedAt" FROM job_cursors WHERE "runId" = $1::uuid ORDER BY partition`,
               run.id,
             ),
-            this.db.$queryRawUnsafe<{ status: string; n: number; rows: number }[]>(`SELECT status, COUNT(*)::int AS n, COALESCE(SUM(rows), 0)::int AS rows FROM job_chunks WHERE "runId" = $1 GROUP BY status`, run.id),
-            this.db.$queryRawUnsafe<{ nextKey: string; endKey: string | null; exhausted: boolean }[]>(`SELECT "nextKey", "endKey", exhausted FROM job_frontier WHERE "runId" = $1`, run.id),
+            this.db.$queryRawUnsafe<{ status: string; n: number; rows: number }[]>(`SELECT status, COUNT(*)::int AS n, COALESCE(SUM(rows), 0)::int AS rows FROM job_chunks WHERE "runId" = $1::uuid GROUP BY status`, run.id),
+            this.db.$queryRawUnsafe<{ nextKey: string; endKey: string | null; exhausted: boolean }[]>(`SELECT "nextKey", "endKey", exhausted FROM job_frontier WHERE "runId" = $1::uuid`, run.id),
             this.db.$queryRawUnsafe<{ startKey: string; endKey: string; attempts: number; lastErrorCode: string | null; parkedAt: Date | null; alertedAt: Date | null }[]>(
-              `SELECT "startKey", "endKey", attempts, "lastErrorCode", "parkedAt", "alertedAt" FROM job_chunks WHERE "runId" = $1 AND status = 'PARKED' ORDER BY "startKey" LIMIT 50`,
+              `SELECT "startKey", "endKey", attempts, "lastErrorCode", "parkedAt", "alertedAt" FROM job_chunks WHERE "runId" = $1::uuid AND status = 'PARKED' ORDER BY "startKey" LIMIT 50`,
               run.id,
             ),
           ]),
@@ -723,7 +723,7 @@ export class JobRunner {
   async resumeCursor(runId: string, partition: number): Promise<number> {
     return this.connections.run(() =>
       this.db.$executeRawUnsafe(
-        `UPDATE job_cursors SET "parkedAt" = NULL, "alertedAt" = NULL, attempts = 0, "lastErrorCode" = NULL WHERE "runId" = $1 AND partition = $2 AND "parkedAt" IS NOT NULL`,
+        `UPDATE job_cursors SET "parkedAt" = NULL, "alertedAt" = NULL, attempts = 0, "lastErrorCode" = NULL WHERE "runId" = $1::uuid AND partition = $2 AND "parkedAt" IS NOT NULL`,
         runId,
         partition,
       ),
@@ -734,7 +734,7 @@ export class JobRunner {
   async resumeChunk(runId: string, startKey: string): Promise<number> {
     return this.connections.run(() =>
       this.db.$executeRawUnsafe(
-        `UPDATE job_chunks SET status = 'PENDING', "parkedAt" = NULL, "alertedAt" = NULL, attempts = 0, "lastErrorCode" = NULL WHERE "runId" = $1 AND "startKey" = $2 AND status = 'PARKED'`,
+        `UPDATE job_chunks SET status = 'PENDING', "parkedAt" = NULL, "alertedAt" = NULL, attempts = 0, "lastErrorCode" = NULL WHERE "runId" = $1::uuid AND "startKey" = $2 AND status = 'PARKED'`,
         runId,
         startKey,
       ),

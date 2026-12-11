@@ -3,13 +3,13 @@
  * Format: choice:<env>:<owner>:<scope>:<id>
  *
  * Nothing is cached. The first two keys are written by auth-staff-service and only read here; both decide who may call,
- * so a Redis outage refuses the call (fails closed). The third is this service's own counter for the agent's API limit.
+ * so a Redis outage refuses the call (fails closed). The third is this service's own counter for the connector's API limit.
  */
 
 const ENV = process.env.REDIS_KEY_ENV ?? 'prod';
 
 export const REDIS_TTL = {
-  AGENT_RATE_WINDOW_SECONDS: 3600,
+  CONNECTOR_RATE_WINDOW_SECONDS: 3600,
 } as const;
 
 export const REDIS_KEYS = {
@@ -25,9 +25,9 @@ export const REDIS_KEYS = {
    */
   externalClient: (clientId: string) => `choice:${ENV}:auth:external_client:${clientId}`,
 
-  /** Calls per agent across /tally-agent/*, counted per hour (agent protocol section 2). */
-  agentRateLimit: (clientId: string) => `choice:${ENV}:tally:rate_limit:agent:${clientId}`,
+  /** Calls per connector across /tally-connector/*, counted per hour (connector protocol section 2). */
+  connectorRateLimit: (clientId: string) => `choice:${ENV}:tally:rate_limit:connector:${clientId}`,
 
-  /** A channel, not a key: the company whose queue changed, for the pods whose agent waits on it (queue/wake.service.ts). */
+  /** A channel, not a key: the company whose queue changed, for the pods whose connector waits on it (queue/wake.service.ts). */
   queueWake: () => `choice:${ENV}:tally:wake:queue`,
 } as const;

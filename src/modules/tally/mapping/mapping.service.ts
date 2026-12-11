@@ -1,9 +1,10 @@
 import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Prisma, TallyConnection, TallyMapping } from '@prisma/client';
-import { defaultMapping, unitsFromTally } from '../domain/mapping';
+import { defaultMapping, spellingByKey, unitsFromTally } from '../domain/mapping';
+import { numberingOf, TypeSeries } from '../domain/reconcile';
 import { businessToday } from '../../../common/utils/date.util';
-import type { Book, MappingData, NameOverride, TallyMode } from '../domain/types';
+import type { Book, MappingData, NameOverride, TallyMode, TallySpelling, VoucherNumbering } from '../domain/types';
 import { OwnerReaderService } from '../sources/owner-reader.service';
 
 type Db = Prisma.TransactionClient;
@@ -11,12 +12,15 @@ type Db = Prisma.TransactionClient;
 /** Names read in one statement. */
 const NAMES_PAGE = 1000;
 
-/** Tally's master list, once the agent has uploaded it: empty sets mean "not known yet", and nothing is checked against them. */
+/** Tally's master list, once the connector has uploaded it: empty sets mean "not known yet", and nothing is checked against them. */
 export interface KnownNames {
   ledgers: Set<string>;
   items: Set<string>;
   units: Set<string>;
 }
+
+/** Tally's spelling of each known name, whatever its capitals and extra spaces (Book.spelling). */
+export const spellingOf = (known: Pick<KnownNames, 'ledgers' | 'items'>): TallySpelling => ({ ledgers: spellingByKey(known.ledgers), items: spellingByKey(known.items) });
 
 /**
  * The company's mapping (voucher types, ledgers, tender banks, units…), its name overrides and Tally's master list, and the
@@ -86,8 +90,16 @@ export class MappingService {
     }
   }
 
-  /** Tally's ledger, item and unit names, NAMES_PAGE a statement on the primary key: names only, as many as there are masters. */
-  async known(db: Db, companyId: string): Promise<KnownNames> {
+  /**
+   * Tally's ledger, item and unit names, NAMES_PAGE a statement on the primary key: names only, as many as there are masters. Only
+   * once a whole list has been stored in this mode (its MASTERS cursor holds the rows it read: tally_pull_cursors' unique key, the
+   * company and mode its prefix): until then the names held are only those a read-back, a read by change number or the setup's check
+   * added (0.2.0 step 5-5), and a name missing from them says nothing, so nothing is checked (0.2.0 step 7-1: before this, a
+   * pairing in office hours, its whole list not yet read, sent every voucher naming an older ledger to a person).
+   */
+  async known(db: Db, companyId: string, mode: TallyConnection['mode']): Promise<KnownNames> {
+    const whole = await db.tallyPullCursor.findFirst({ where: { companyId, mode, stream: 'MASTERS', tile: '', rows: { gt: 0 } }, select: { id: true } });
+    if (!whole) return { ledgers: new Set(), items: new Set(), units: new Set() };
     const read = async (type: 'LEDGER' | 'STOCKITEM' | 'UNIT') => {
       const names = new Set<string>();
       let after = '';
@@ -116,7 +128,7 @@ export class MappingService {
 
   /** A book for one company and mode: the owners' base data (one read each), the mapping and the overrides. */
   async book(db: Db, conn: Pick<TallyConnection, 'companyId' | 'mode'>, now = new Date()): Promise<Book> {
-    const [row, overrides, base] = await Promise.all([this.ensure(db, conn.companyId), this.overrides(db, conn.companyId), this.owners.loadBase(conn.companyId)]);
+    const [row, overrides, base, numbering] = await Promise.all([this.ensure(db, conn.companyId), this.overrides(db, conn.companyId), this.owners.loadBase(conn.companyId), this.numbering(db, conn.companyId)]);
     return {
       companyId: conn.companyId,
       mode: conn.mode as TallyMode,
@@ -132,6 +144,17 @@ export class MappingService {
       priceLevels: base.priceLevels,
       today: businessToday(undefined, now),
       clearCreditPeriod: this.clearCreditPeriod,
+      numbering,
     };
+  }
+
+  /**
+   * Who numbers each of the company's voucher types, from Tally's voucher types as last read (tally_voucher_types, a few tens of rows
+   * by its primary key): TALLY or ERP by lower-case name (0.2.0 step 3, open item 1). Empty before the first read: every type then
+   * counts as Tally's.
+   */
+  async numbering(db: Db, companyId: string): Promise<Map<string, VoucherNumbering>> {
+    const rows = await db.tallyVoucherType.findMany({ where: { companyId }, orderBy: { nameKey: 'asc' }, take: 500, select: { nameKey: true, series: true } });
+    return new Map(rows.map((r) => [r.nameKey, numberingOf({ series: (Array.isArray(r.series) ? r.series : []) as unknown as TypeSeries[] })]));
   }
 }

@@ -15,7 +15,8 @@ const SAMPLE_VALUE = /change-me|choice-super-secret/i;
  *   JWT_PRIVATE_KEY            auth-staff-service only (user tokens)
  *   EXTERNAL_JWT_PRIVATE_KEY   auth-staff-service only (external app tokens); EXTERNAL_JWT_PUBLIC_KEY in tally-sync-service only
  *   SERVICE_JWT_PRIVATE_KEY    each service in SERVICE_TOKEN_SIGNERS, holding its own pair (notification-email-service,
- *                              tally-sync-service, auth-staff-service: apart from its JWT_ pair); each verifier below holds the public keys of the signers it accepts, and no others
+ *                              tally-sync-service, auth-staff-service: apart from its JWT_ pair; and the five owners of
+ *                              printed documents, 0.2.0 D2-48); each verifier below holds the public keys of the signers it accepts, and no others
  */
 const USER_TOKEN_SIGNER = 'auth-staff-service';
 const EXTERNAL_TOKEN_SIGNER = 'auth-staff-service';
@@ -24,10 +25,16 @@ const SERVICE_TOKEN_SIGNER_NAMES = Object.keys(SERVICE_TOKEN_SIGNERS);
 // The services that accept service tokens, and from whom
 const SERVICE_TOKEN_VERIFIERS: Record<string, readonly ServiceTokenSigner[]> = {
   'compliance-einvoice-service': ['notification-email-service'],
-  'customer-receivables-service': ['tally-sync-service'],
+  // tally-sync's group write-back; notification fetches the receipt and statement PDFs it attaches (0.2.0 D2-48)
+  'customer-receivables-service': ['tally-sync-service', 'notification-email-service'],
+  // Draws the printed documents for their owners (0.2.0 D2-48): takes service tokens only, never a person's
+  'document-render-service': ['compliance-einvoice-service', 'customer-receivables-service', 'inventory-godown-service', 'procurement-payables-service', 'logistics-dispatch-service'],
   // POST /internal/staff-security-mail: reset codes and account notices, never through Kafka
   'notification-email-service': ['auth-staff-service'],
 };
+
+/** Services that take no person's token and set no cookie: service tokens only (the document render service, D2-48). */
+const SERVICE_TOKEN_ONLY: readonly string[] = ['document-render-service'];
 
 function productionProblems(): string[] {
   const samples = REQUIRED_SECRETS.filter((name) => SAMPLE_VALUE.test(process.env[name] ?? '')).map((name) => `${name} still holds the sample value`);
@@ -90,6 +97,12 @@ function jwtKeyProblems(service: string): string[] {
 
   attempt(problems, () => {
     const current = readPublicKey('JWT_PUBLIC_KEY');
+    if (SERVICE_TOKEN_ONLY.includes(service)) {
+      // It never reads a person's token: a user key here would only widen what it could be made to accept
+      if (current) throw new Error(`JWT_PUBLIC_KEY must not be set here: ${service} takes service tokens only`);
+      if (serviceKeySet().size === 0) throw new Error(`No service token key is set: ${service} would refuse every call`);
+      return;
+    }
     if (!current) throw new Error('JWT_PUBLIC_KEY is not set');
     readPublicKey('JWT_PUBLIC_KEY_PREVIOUS');
 
@@ -137,7 +150,8 @@ function jwtKeyProblems(service: string): string[] {
  * Call after AppModule is imported, because ConfigModule.forRoot loads .env at that point.
  */
 export function assertRequiredSecrets(): void {
-  const problems = REQUIRED_SECRETS.flatMap((name) => {
+  const required = SERVICE_TOKEN_ONLY.includes(SERVICE_METADATA.name) ? [] : REQUIRED_SECRETS;
+  const problems = required.flatMap((name) => {
     const value = process.env[name];
     if (!value) return [`${name} is not set`];
     return value.length < MIN_SECRET_LENGTH ? [`${name} is shorter than ${MIN_SECRET_LENGTH} characters`] : [];

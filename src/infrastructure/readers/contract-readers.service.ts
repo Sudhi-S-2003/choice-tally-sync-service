@@ -11,12 +11,12 @@ const OWNERS: Record<Owner, { env: string; label: string }> = {
   customer: { env: 'CUSTOMER_READ_DATABASE_URL', label: 'Customers and receivables' },
   procurement: { env: 'PROCUREMENT_READ_DATABASE_URL', label: 'Procurement and payables' },
   inventory: { env: 'INVENTORY_READ_DATABASE_URL', label: 'Inventory' },
-  // auth-staff-service's v_staff_directory as choice_auth_reader: only the names the console shows for who did what
-  auth: { env: 'AUTH_READ_DATABASE_URL', label: 'Staff directory' },
+  // auth-staff-service's v_staff_directory and v_tally_external_apps as choice_auth_reader: names for who did what, and the external app a pairing uses (0.2.0 step 3-4)
+  auth: { env: 'AUTH_READ_DATABASE_URL', label: 'Staff and external apps' },
 };
 
 /**
- * Reads across services (AGENT.md 3.5): pg on the owners' v_tally_* contract views, and auth's v_staff_directory for names,
+ * Reads across services (AGENT.md 3.5): pg on the owners' v_tally_* contract views, and auth's v_staff_directory (names) and v_tally_external_apps (the guided setup),
  * one read-only role per owner (choice_<owner>_reader), never HTTP and never cached. One small lazy pool per owner, so a scan does not open connections to
  * an owner it does not need. Every statement is bounded: a company, a time or an id list, and a LIMIT (owner-reader.service.ts).
  */

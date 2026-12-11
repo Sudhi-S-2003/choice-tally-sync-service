@@ -23,6 +23,20 @@ const GUARD_PAGE = 1000;
 const FLOOR_MARGIN = BigInt(100);
 const STEP = { wait: false, timeoutMs: 60_000, lockTimeoutMs: 5_000, quiet: true } as const;
 
+/**
+ * Listed rows into the stage, however many, as one JSON value, so the text never changes. Prisma's createMany writes the columns in a new
+ * order each time: every 500 rows would be a new prepared statement of over 1 MB in PostgreSQL's memory, up to 200 of them per
+ * connection (analytics' activity feed took staging's database down so, 16 Dec 2026).
+ */
+const STAGE_ROWS = `
+  INSERT INTO tally_listing_rows ("runId", "masterId", "companyId", mode, epoch, "requestId", "alterId", guid, "remoteId", "voucherType", number, date, party, amount,
+    cancelled, optional, "postDated")
+  SELECT u."runId", u."masterId", u."companyId", u.mode, u.epoch, u."requestId", u."alterId", u.guid, u."remoteId", u."voucherType", u.number, u.date, u.party, u.amount,
+    u.cancelled, u.optional, u."postDated"
+  FROM jsonb_to_recordset($1::jsonb) AS u("runId" uuid, "masterId" bigint, "companyId" text, mode "TallyMode", epoch int, "requestId" uuid, "alterId" bigint, guid text,
+    "remoteId" text, "voucherType" text, number text, date date, party text, amount numeric, cancelled boolean, optional boolean, "postDated" boolean)
+  ON CONFLICT DO NOTHING`;
+
 /** A wrong-shape answer (fault F19): nothing of it is used, and a person is told. */
 export const EXPORT_SHAPE = 'EXPORT_SHAPE';
 
@@ -164,8 +178,8 @@ export class PullService {
         runId, requestId: r.id, companyId: r.companyId, mode: r.mode, epoch: r.epoch, masterId: BigInt(x.masterId), alterId: BigInt(x.alterId), guid: x.guid, remoteId: x.remoteId, voucherType: x.voucherType,
         number: x.number, date: toDbDate(x.date), party: x.party, amount: x.amount, cancelled: x.cancelled, optional: x.optional, postDated: x.postDated,
       }));
-      const made = await db.tallyListingRow.createMany({ data, skipDuplicates: true });
-      if (made.count === data.length) continue;
+      const made = await db.$executeRawUnsafe(STAGE_ROWS, JSON.stringify(data, (_key, v) => (typeof v === 'bigint' ? String(v) : v)));
+      if (made === data.length) continue;
       for (const d of data) await db.tallyListingRow.updateMany({ where: { runId, masterId: d.masterId, alterId: { lt: d.alterId } }, data: d });
     }
   }
@@ -180,7 +194,7 @@ export class PullService {
       const [page] = await this.prisma.$queryRaw<{ last: bigint | null; n: number; bare: boolean | null }[]>`/* shape-guard */
         WITH page AS (
           SELECT r."masterId", r."remoteId", r."voucherType", r.number, r.date FROM tally_listing_rows r
-           WHERE (r."requestId", r."masterId") > (${r.id}, ${after}::bigint) AND r."requestId" <= ${r.id}
+           WHERE (r."requestId", r."masterId") > (${r.id}::uuid, ${after}::bigint) AND r."requestId" <= ${r.id}::uuid
            ORDER BY r."requestId", r."masterId" LIMIT ${GUARD_PAGE}::int)
         SELECT MAX(page."masterId") AS last, COUNT(*)::int AS n, BOOL_OR(page."remoteId" IS NULL AND ours.hit) AS bare
           FROM page LEFT JOIN LATERAL (
@@ -311,7 +325,7 @@ export class PullService {
     await db.$executeRaw`/* checked-page */
       UPDATE tally_jobs j SET "notCheckedSince" = NULL
        WHERE j."companyId" = ${conn.companyId} AND j.mode = ${conn.mode}::"TallyMode" AND j."notCheckedSince" IS NOT NULL AND j.lane = 'VOUCHER' AND j."tallyEpoch" = ${conn.epoch}::int AND j."tallyMasterId" = ANY(${masterIds}::bigint[])
-         AND j."notCheckedSince" < (SELECT n.at FROM tally_nightly_runs n WHERE n.id = ${runId})`;
+         AND j."notCheckedSince" < (SELECT n.at FROM tally_nightly_runs n WHERE n.id = ${runId}::uuid)`;
     return db.$executeRaw`/* verify-page */
       UPDATE tally_jobs j SET state = 'VERIFIED', "verifiedAt" = ${now}::timestamptz
        WHERE j."companyId" = ${conn.companyId} AND j.mode = ${conn.mode}::"TallyMode" AND j."tallyEpoch" = ${conn.epoch}::int AND j."tallyMasterId" = ANY(${masterIds}::bigint[])
@@ -326,7 +340,7 @@ export class PullService {
       const gone = await db.$executeRaw`/* clean-page */
         DELETE FROM tally_listing_rows WHERE ctid = ANY(ARRAY(
           SELECT l.ctid FROM tally_listing_rows l
-           WHERE (l."runId", l."masterId") > (${cur.runId}, -1::bigint) AND l."runId" <= ${cur.runId}
+           WHERE (l."runId", l."masterId") > (${cur.runId}::uuid, -1::bigint) AND l."runId" <= ${cur.runId}::uuid
            ORDER BY l."runId", l."masterId" LIMIT ${CLEAN_PAGE}::int))`;
       if (gone === CLEAN_PAGE) return;
     }

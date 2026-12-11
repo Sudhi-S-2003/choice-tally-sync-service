@@ -57,7 +57,7 @@ export function orderByKeyset(field: string, sortOrder: 'asc' | 'desc', nullable
  *    filters by. Without the bound a deep page read every row before it (428,000 for one page of 51, PostgreSQL 18,
  *    24 Nov 2026).
  *  - A non-null position on a nullable column: the same, so the null rows are NOT in it. They come after the last of
- *    these, so the caller continues with keysetNulls when its page is not full (pageOrCursor does).
+ *    these, so the caller continues with keysetNulls when its page is not full (boundedList does).
  *  - A null position (nullable only): the remaining null rows, past the id.
  */
 export function keysetWhere(

@@ -1,21 +1,23 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, TallyConnection, TallyPullCursor, TallyPullStream, TallyReadKind, TallyReadPriority, TallyReadRequest, TallyVoucherLink } from '@prisma/client';
+import { Prisma, TallyConnection, TallyMode, TallyPullCursor, TallyPullStream, TallyReadKind, TallyReadPriority, TallyReadRequest, TallyVoucherLink } from '@prisma/client';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { addDays, fromDbDate, startOfBusinessDay, toDbDate, wallClock } from '../../../common/utils/date.util';
 import { AlertsService } from '../alerts/alerts.service';
-import { BODIES_PER_READ, FULL_WINDOW, HIDDEN_ALERT_MS, HIDDEN_MAX_PAUSE_MS, HIDDEN_PAUSE_MS, inBackupWindow, officeHours, RECHECK_BEFORE_MS, SCAN_BUDGET, WITNESSES_A_SIDE } from '../domain/rules';
+import { BODIES_PER_READ, FULL_WINDOW, HIDDEN_ALERT_MS, HIDDEN_MAX_PAUSE_MS, HIDDEN_PAUSE_MS, inBackupWindow, officeHours, READ_LEASE_SECONDS, RECHECK_BEFORE_MS, SCAN_BUDGET, WITNESSES_A_SIDE } from '../domain/rules';
+import { gateOf, handoutMoved, lateLeases, markSuspect, p95Of, ReadGate, recordTiming, templatesOf } from './read-templates';
+import { reauditLookAgain } from './number-gaps';
 import { covers, hiddenDates } from './period';
 
 type Db = Prisma.TransactionClient;
 export type PullConn = Pick<TallyConnection, 'id' | 'companyId' | 'mode' | 'epoch' | 'vchCounter' | 'breakerAt' | 'recheckSince'>;
+/** What the masters-by-change-number read needs of a connection. */
+export type MasterConn = Pick<TallyConnection, 'companyId' | 'mode' | 'epoch' | 'mstCounter' | 'breakerAt' | 'recheckSince'>;
 
 /** What the history check keeps of a voucher. */
 const HISTORY_LINK = { masterId: true, alterId: true, guid: true, remoteId: true, date: true } as const;
 type HistoryLink = Pick<TallyVoucherLink, keyof typeof HISTORY_LINK>;
 
-/** Reads the agent takes for heavy whatever their priority (its exports.ts HEAVY_KINDS): the same list, kept in step by hand. */
-const HEAVY_KINDS: TallyReadKind[] = ['EXPORT_LIST_BY_TYPE', 'EXPORT_ALTERED_WINDOW', 'EXPORT_MASTERS'];
 /** The history check: this many vouchers of the highest change numbers, and further back one at each doubled distance. With the witnesses, 50 at most. */
 const HISTORY_TOP = 30;
 const HISTORY_BACK = BODIES_PER_READ - HISTORY_TOP - 2 * WITNESSES_A_SIDE;
@@ -35,6 +37,14 @@ const PRUNE_OWN = 1000;
 const RECHECK_JOBS = 1000;
 /** The voucher types are read, and the master list, once a day. */
 export const DAILY_MS = 24 * 60 * 60 * 1000;
+/** The master types read by change number, in this order (0.2.0 step 5-5): the busiest first. */
+export const MASTER_TYPES = ['LEDGER', 'STOCKITEM', 'GROUP', 'UNIT'] as const;
+export type MasterType = (typeof MASTER_TYPES)[number];
+/** The reasons of the reads of 0.2.0 step 5-5: masters by change number, and the setup's names. */
+export const MASTER_CHANGES = 'MASTER_CHANGES';
+export const SETUP_NAME = 'SETUP_NAME';
+/** The kinds of 0.2.0 step 5-5 are asked only of a connector that says it has them (hello tally.kinds): an older one refuses them. */
+export const hasKind = (conn: Pick<TallyConnection, 'connectorKinds'>, kind: string): boolean => conn.connectorKinds.includes(kind);
 
 /**
  * What is asked of Tally, and when (P4 sections 3.4, 5 and 6): one small request at a time, a scan only when Tally's counter
@@ -68,15 +78,65 @@ export class PullRequestsService {
   }
 
   /**
-   * The reads the agent may be given now. One given back because Tally was away waits a little (notBefore). In office hours a
-   * read whose cost grows with the books is not given unless it is in the budget: the agent would give it back (P4 3.4).
+   * The reads the connector may be given now, by the read templates' gate of the connection's mode (0.2.0 step 5-4,
+   * read-templates.ts). One given back because Tally was away waits a little (notBefore). A suspect kind is never given. In office
+   * hours a kind with no timing at all waits for the evening (unknown counts as heavy), and a HEAVY kind (its cost grows with the
+   * books, or its measured p95 says so) is not given unless it is in the budget: the connector would give it back (P4 3.4).
    */
-  mayBeMade(now: Date, agentKinds: string[] = []): Prisma.TallyReadRequestWhereInput {
-    // Only kinds the agent says it has on; one that has not said takes them all
-    const kinds = agentKinds.length ? { kind: { in: agentKinds.filter((k): k is TallyReadKind => k in TallyReadKind) } } : {};
-    const due: Prisma.TallyReadRequestWhereInput = { AND: [{ OR: [{ notBefore: null }, { notBefore: { lte: now } }] }, kinds] };
+  mayBeMade(now: Date, connectorKinds: string[], gate: ReadGate): Prisma.TallyReadRequestWhereInput {
+    // Only kinds the connector says it has on; one that has not said takes them all
+    const kinds = connectorKinds.length ? { kind: { in: connectorKinds.filter((k): k is TallyReadKind => k in TallyReadKind) } } : {};
+    const notSuspect = gate.suspect.length ? { kind: { notIn: gate.suspect } } : {};
+    const due: Prisma.TallyReadRequestWhereInput = { AND: [{ OR: [{ notBefore: null }, { notBefore: { lte: now } }] }, kinds, notSuspect] };
     if (!this.inOfficeHours(now)) return due;
-    return { AND: [due, { OR: [{ inBudget: true }, { priority: { not: 'HEAVY' }, kind: { notIn: HEAVY_KINDS } }] }] };
+    const timed = gate.untimed.length ? { kind: { notIn: gate.untimed } } : {};
+    return { AND: [due, timed, { OR: [{ inBudget: true }, { priority: { not: 'HEAVY' }, kind: { notIn: gate.heavy } }] }] };
+  }
+
+  // ---------------------------------------------------------------------------
+  // The read templates (0.2.0 step 5-4, read-templates.ts)
+  // ---------------------------------------------------------------------------
+
+  /** The gate of each mode, from one read of the templates (a fixed set of rows). */
+  async gates(db: Db | PrismaService): Promise<(mode: TallyMode) => ReadGate> {
+    const rows = await templatesOf(db as Db);
+    return (mode) => gateOf(rows, mode);
+  }
+
+  /** A finished read's time, in the transaction that records its result. */
+  recordTiming(db: Db, r: Pick<TallyReadRequest, 'mode' | 'kind'>, ms: number, now: Date): Promise<void> {
+    return recordTiming(db, r.mode, r.kind, ms, now);
+  }
+
+  /** A read that timed out or stopped Tally: its kind is suspect, with the house alert the first time, in the caller's transaction. */
+  async suspect(db: Db, r: Pick<TallyReadRequest, 'id' | 'mode' | 'kind'>, reason: string, now: Date): Promise<boolean> {
+    const set = await markSuspect(db, r.mode, r.kind, reason, r.id, now);
+    if (set) await this.alerts.readSuspect(db, r.mode, r.kind, now);
+    return set;
+  }
+
+  /** The connector sent something of this read: the others it took with it are waiting their turn, not late (read-templates.ts). */
+  handoutMoved(db: Db | PrismaService, r: Pick<TallyReadRequest, 'leasedBy' | 'leasedAt'>, now: Date): Promise<void> {
+    return handoutMoved(db as Db, r, now);
+  }
+
+  /**
+   * Leases the connector held past their time with no answer: each marks its kind suspect, and the lease is left as it is, so a
+   * late answer is still taken. Nothing of a suspect kind is handed out again (mayBeMade) until a person turns it back on.
+   */
+  async lateReads(prisma: PrismaService, now: Date): Promise<number> {
+    const late = await lateLeases(prisma as unknown as Db, now);
+    let marked = 0;
+    for (const r of late) {
+      const set = await prisma.$transaction((tx) => this.suspect(tx, r, `Not answered within ${READ_LEASE_SECONDS / 60} minutes (read ${r.id} of ${r.companyId}): it may still be with Tally.`, now));
+      if (set) marked++;
+    }
+    return marked;
+  }
+
+  /** A kind's p95 in a mode, or null with no timing at all: what mayScan falls back on for a cursor with no time of its own. */
+  p95Of(db: Db, mode: TallyMode, kind: TallyReadKind): Promise<number | null> {
+    return p95Of(db, mode, kind);
   }
 
   /** Tally answers again, or its company is open again: the reads that waited for it are asked for at once. */
@@ -84,9 +144,15 @@ export class PullRequestsService {
     await db.tallyReadRequest.updateMany({ where: { companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, state: 'PENDING', notBefore: { not: null } }, data: { notBefore: null } });
   }
 
-  /** Whether a scan may be asked for now: at night at once; in office hours not before 100 times the last one's length. */
-  mayScan(cur: Pick<TallyPullCursor, 'lastMs' | 'lastAt'>, now: Date): boolean {
-    if (!this.inOfficeHours(now) || !cur.lastAt || !cur.lastMs) return true;
+  /**
+   * Whether a scan may be asked for now: at night at once; in office hours not before 100 times the last one's length. A cursor with
+   * no time of its own goes by its kind's template (`known`, its p95): with no timing at all it waits for the evening (0.2.0 step
+   * 5-4: unknown timing counts as heavy; before, a read with no timing went through).
+   */
+  mayScan(cur: Pick<TallyPullCursor, 'lastMs' | 'lastAt'>, now: Date, known: number | null): boolean {
+    if (!this.inOfficeHours(now)) return true;
+    if (!cur.lastMs) return !!known;
+    if (!cur.lastAt) return true;
     return now.getTime() - cur.lastAt.getTime() >= cur.lastMs * SCAN_BUDGET;
   }
 
@@ -179,7 +245,8 @@ export class PullRequestsService {
     if (cur.position < upTo) {
       const span = upTo - cur.position;
       if (span <= BigInt(COUNT_AT_MOST)) {
-        const own = await db.tallyOwnChange.count({ where: { companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, alterId: { gt: cur.position, lte: upTo } } });
+        // The span is at most COUNT_AT_MOST change numbers, one row each at most: the count stops there whatever the table holds
+        const own = await db.tallyOwnChange.count({ where: { companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, alterId: { gt: cur.position, lte: upTo } }, take: COUNT_AT_MOST + 1 });
         if (BigInt(own) === span) {
           await this.moveTo(db, cur, upTo);
           return void (await this.askBodies(db, conn, now));
@@ -189,7 +256,7 @@ export class PullRequestsService {
       const since = cur.movedAt ?? now;
       if (!cur.movedAt) await db.tallyPullCursor.updateMany({ where: { id: cur.id }, data: { movedAt: now } });
       const inHand = now.getTime() - since.getTime() < IN_HAND_MS && !!(await db.tallyJob.findFirst({ where: { companyId: conn.companyId, mode: conn.mode, state: 'SENDING' }, select: { id: true } }));
-      if (inHand || !this.mayScan(cur, now)) return void (await this.askBodies(db, conn, now));
+      if (inHand || !this.mayScan(cur, now, await this.p95Of(db, conn.mode, 'EXPORT_ALTERED_WINDOW'))) return void (await this.askBodies(db, conn, now));
       // Windows and wanted vouchers take turns: with a counter that keeps moving, a window would take every turn of the budget
       if (cur.bodiesNext && (await this.askBodies(db, conn, now))) return;
       const full = span <= BigInt(FULL_WINDOW);
@@ -200,10 +267,21 @@ export class PullRequestsService {
     await this.askBodies(db, conn, now);
   }
 
-  /** The window is read, or was all ours: the position moves, and what accounted for it is removed, a page at a time. */
+  /**
+   * The window is read, or was all ours: the position moves, and what accounted for it is removed, a page at a time. A move that took
+   * effect (the compare-and-set won) re-audits the number gaps a person asked to look at again before it (0.2.0 step 4-4: number-gaps.ts
+   * reauditLookAgain, one chunk in this transaction).
+   */
   async moveTo(db: Db, cur: TallyPullCursor, position: bigint): Promise<void> {
-    await db.tallyPullCursor.updateMany({ where: { id: cur.id, position: cur.position }, data: { position, state: 'IDLE', upper: null, runId: null, page: BigInt(0), movedAt: null, attempts: 0, lastErrorCode: null } });
+    const moved = await db.tallyPullCursor.updateMany({ where: { id: cur.id, position: cur.position }, data: { position, state: 'IDLE', upper: null, runId: null, page: BigInt(0), movedAt: null, attempts: 0, lastErrorCode: null } });
     const where = { companyId: cur.companyId, mode: cur.mode, epoch: cur.epoch };
+    if (moved.count && cur.stream === 'CHANGES' && position > cur.position) await reauditLookAgain(db, where, position, new Date());
+    // The master counter's own changes are apart (0.2.0 step 5-5): Tally counts masters and vouchers on two counters
+    if (cur.stream === 'MASTER_CHANGES') {
+      const own = await db.tallyOwnMasterChange.findMany({ where: { ...where, alterId: { lte: position } }, orderBy: { alterId: 'asc' }, take: PRUNE_OWN, select: { alterId: true } });
+      if (own.length) await db.tallyOwnMasterChange.deleteMany({ where: { ...where, alterId: { lte: own[own.length - 1].alterId } } });
+      return;
+    }
     const old = await db.tallyOwnChange.findMany({ where: { ...where, alterId: { lte: position } }, orderBy: { alterId: 'asc' }, take: PRUNE_OWN, select: { alterId: true } });
     if (old.length) await db.tallyOwnChange.deleteMany({ where: { ...where, alterId: { lte: old[old.length - 1].alterId } } });
   }
@@ -234,7 +312,7 @@ export class PullRequestsService {
     if (!next.length) return false;
     if (await db.tallyReadRequest.findFirst({ where: { ...base, state: { in: ['PENDING', 'LEASED'] }, priority: 'PULL_ONE' }, select: { id: true } })) return false;
     const cur = await this.cursor(db, conn, 'CHANGES', '', conn.vchCounter ?? BigInt(0));
-    if (cur.parkedAt || !this.mayScan(cur, now)) return false;
+    if (cur.parkedAt || !this.mayScan(cur, now, await this.p95Of(db, conn.mode, 'EXPORT_VOUCHERS_BY_MASTERIDS'))) return false;
     const r = await this.ask(db, conn, { kind: 'EXPORT_VOUCHERS_BY_MASTERIDS', params: { ids: next.map((n) => Number(n.masterId)) }, reason: 'BODY', priority: 'PULL_ONE', inBudget: true, cursorId: cur.id });
     await db.tallyWantedBody.updateMany({ where: { ...base, masterId: { in: next.map((n) => n.masterId) }, requestId: null }, data: { requestId: r.id } });
     await db.tallyPullCursor.updateMany({ where: { id: cur.id }, data: { lastAt: now, bodiesNext: false } });
@@ -260,14 +338,15 @@ export class PullRequestsService {
       take: RECHECK_JOBS,
       select: { tallyMasterId: true, docDate: true },
     });
-    await this.askRecheck(db, conn, jobs);
+    await this.askRecheck(db, conn, jobs.map((j) => ({ masterId: j.tallyMasterId!, date: j.docDate })));
     const masters = await db.tallyJob.updateMany({ where: { companyId: conn.companyId, mode: conn.mode, syncedAt: { gte: from, lte: now }, lane: 'MASTER', action: 'CREATE', state: { in: ['SYNCED', 'VERIFIED'] }, origin: 'APP' }, data: { notCheckedSince: since } });
     if (masters.count) await this.namesBehind(db, conn, now);
     return jobs.length;
   }
 
-  private async askRecheck(db: Db, conn: Pick<PullConn, 'companyId' | 'mode' | 'epoch'>, jobs: { tallyMasterId: bigint | null; docDate: Date }[]): Promise<void> {
-    const dates = new Map(jobs.map((j) => [Number(j.tallyMasterId), j.docDate]));
+  /** Asks for these vouchers by their Tally ids, before anything new is sent: what is not there any more is found missing. */
+  async askRecheck(db: Db, conn: Pick<PullConn, 'companyId' | 'mode' | 'epoch'>, vouchers: { masterId: bigint; date: Date }[]): Promise<void> {
+    const dates = new Map(vouchers.map((v) => [Number(v.masterId), v.date]));
     const ids = [...dates.keys()];
     for (let i = 0; i < ids.length; i += RECHECK_IDS) {
       const check = ids.slice(i, i + RECHECK_IDS);
@@ -314,7 +393,7 @@ export class PullRequestsService {
       take: RECHECK_JOBS,
       select: { tallyMasterId: true, docDate: true },
     });
-    await this.askRecheck(db, conn, jobs);
+    await this.askRecheck(db, conn, jobs.map((j) => ({ masterId: j.tallyMasterId!, date: j.docDate })));
   }
 
   /**
@@ -346,6 +425,63 @@ export class PullRequestsService {
   /** A look-up read waits for Tally: nothing new is sent for the company until it is done. */
   async lookUpWaits(db: Db, conn: Pick<PullConn, 'companyId' | 'mode' | 'epoch'>): Promise<boolean> {
     return !!(await db.tallyReadRequest.findFirst({ where: { companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, state: { in: ['PENDING', 'LEASED'] }, priority: 'LOOK_UP' }, select: { id: true } }));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Masters by change number (0.2.0 step 5-5, TALLY-DATA-CHECK 6k)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Tally's master counter moved: the ledgers, items, groups and units changed in (position, counter], read type by type with the light
+   * template (EXPORT_MASTERS_ALTERED, under a second from change 0 on the client's books), instead of the whole master list (85 to 153
+   * s). A span that is all our own pushes (read back, tally_own_master_changes) moves the position with no read; one with a push still in
+   * hand waits for its read-back, at most IN_HAND_MS. Paced like a window in office hours. The daily list stays: it also removes names
+   * deleted in Tally, which no change number shows. `from`: where the cursor starts when it is first made (the counter heard before).
+   * True when a read was asked.
+   */
+  async askMasterChanges(db: Db, conn: MasterConn, now: Date, from?: bigint | null): Promise<boolean> {
+    if (conn.breakerAt || conn.mstCounter == null || conn.recheckSince) return false;
+    const upTo = BigInt(conn.mstCounter);
+    const cur = await this.cursor(db, conn, 'MASTER_CHANGES', '', from ?? upTo);
+    if (cur.state !== 'IDLE' || cur.parkedAt || cur.position >= upTo) return false;
+    const span = upTo - cur.position;
+    const where = { companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch };
+    if (span <= BigInt(COUNT_AT_MOST)) {
+      // At most COUNT_AT_MOST change numbers, one row each at most: the count stops there whatever the table holds
+      const own = await db.tallyOwnMasterChange.count({ where: { ...where, alterId: { gt: cur.position, lte: upTo } }, take: COUNT_AT_MOST + 1 });
+      if (BigInt(own) === span) {
+        await this.moveTo(db, cur, upTo);
+        return false;
+      }
+    }
+    const since = cur.movedAt ?? now;
+    if (!cur.movedAt) await db.tallyPullCursor.updateMany({ where: { id: cur.id }, data: { movedAt: now } });
+    const inHand = now.getTime() - since.getTime() < IN_HAND_MS && !!(await db.tallyJob.findFirst({ where: { companyId: conn.companyId, mode: conn.mode, state: 'SENDING' }, select: { id: true } }));
+    if (inHand || !this.mayScan(cur, now, await this.p95Of(db, conn.mode, 'EXPORT_MASTERS_ALTERED'))) return false;
+    const r = await this.askMasterType(db, conn, cur.id, MASTER_TYPES[0], cur.position, upTo);
+    await db.tallyPullCursor.updateMany({ where: { id: cur.id, state: 'IDLE' }, data: { state: 'WAITING', upper: upTo, runId: r.id, lastAt: now, page: BigInt(0) } });
+    return true;
+  }
+
+  /** One type's read of a window of master changes, on the MASTER_CHANGES cursor: light, small, in the budget. */
+  askMasterType(db: Db, conn: Pick<PullConn, 'companyId' | 'mode' | 'epoch'>, cursorId: string, type: MasterType, after: bigint, upTo: bigint): Promise<TallyReadRequest> {
+    return this.ask(db, conn, { kind: 'EXPORT_MASTERS_ALTERED', params: { type, after: Number(after), upTo: Number(upTo) }, reason: MASTER_CHANGES, priority: 'PULL_ONE', inBudget: true, cursorId });
+  }
+
+  /**
+   * The setup's check of the ledgers and groups it needs (0.2.0 step 5-5): one EXPORT_MASTER_BY_NAME read for each, tens of milliseconds
+   * each, instead of the whole master list. One batch waits at most: none is asked while one of an earlier batch still waits. The number
+   * asked.
+   */
+  async askNames(db: Db, conn: Pick<PullConn, 'companyId' | 'mode' | 'epoch'>, names: { type: 'LEDGER' | 'GROUP'; name: string }[]): Promise<number> {
+    if (!names.length || (await this.namesWaiting(db, conn))) return 0;
+    for (const n of names) await this.ask(db, conn, { kind: 'EXPORT_MASTER_BY_NAME', params: { type: n.type, name: n.name }, reason: SETUP_NAME, priority: 'PULL_ONE', inBudget: true });
+    return names.length;
+  }
+
+  /** A read of the setup's names still waits for the connector, or for its answer to be read. */
+  async namesWaiting(db: Db | PrismaService, conn: Pick<PullConn, 'companyId' | 'mode' | 'epoch'>): Promise<boolean> {
+    return !!(await db.tallyReadRequest.findFirst({ where: { companyId: conn.companyId, state: { in: ['PENDING', 'LEASED', 'DONE'] }, mode: conn.mode, epoch: conn.epoch, reason: SETUP_NAME, stagedAt: null }, select: { id: true } }));
   }
 
   // ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 // Tally's XML, written and read: ported from the demo's services/tally/xml.ts. The writing helpers and the envelope follow
 // the research toolkit; the reader is a small, dependency-free one, enough to read our own vouchers back, Tally's replies and
-// the agent's exports. Pure: no I/O.
+// the connector's exports. Pure: no I/O.
 import { round2 } from './calc';
 
 export interface ParsedLedgerLine {
@@ -149,11 +149,34 @@ export const num = (s: string) => {
 export const LEDGER_LISTS = ['LEDGERENTRIES.LIST', 'ALLLEDGERENTRIES.LIST'];
 export const INV_LISTS = ['ALLINVENTORYENTRIES.LIST', 'INVENTORYENTRIESIN.LIST', 'INVENTORYENTRIESOUT.LIST'];
 
+/**
+ * A voucher's ledger lines, each once. TallyPrime gives an Invoice-view voucher back with two lists (measured 4 Dec 2026,
+ * TALLY-DATA-CHECK section 6c): LEDGERENTRIES.LIST, the lines entered under the items (the party, the taxes, the round-off), and
+ * ALLLEDGERENTRIES.LIST, every ledger the voucher moves: those again, and the items' sales or purchase ledger that the stock lines
+ * already carry. An Accounting-view voucher comes with ALLLEDGERENTRIES.LIST alone. So the first list is the voucher's when it
+ * has lines, as the builders send it; read together, the party and its bills came twice.
+ */
+export function ledgerNodes(v: XmlNode): XmlNode[] {
+  const entered = filled(v, 'LEDGERENTRIES.LIST');
+  return entered.length ? entered : filled(v, 'ALLLEDGERENTRIES.LIST');
+}
+
+/**
+ * A voucher's stock lines, each once. TallyPrime gives a Stock Journal back with its lines twice (measured 8 Dec 2026,
+ * TALLY-DATA-CHECK section 6j): INVENTORYENTRIESIN.LIST and INVENTORYENTRIESOUT.LIST as sent, and ALLINVENTORYENTRIES.LIST with
+ * the same lines again; read together, every line came twice and the read-back saw a change that was not there. So the in and
+ * out lists are the voucher's when they have lines; else ALLINVENTORYENTRIES.LIST (a sale, a purchase, a credit note).
+ */
+export function stockNodes(v: XmlNode): XmlNode[] {
+  const inOut = [...filled(v, 'INVENTORYENTRIESIN.LIST'), ...filled(v, 'INVENTORYENTRIESOUT.LIST')];
+  return inOut.length ? inOut : filled(v, 'ALLINVENTORYENTRIES.LIST');
+}
+
 /** Σ ledger lines + Σ accounting allocations: 0 for every voucher Tally accepts (mapping §3's sign rule). */
 export function voucherBalance(v: XmlNode) {
   let s = 0;
-  for (const l of LEDGER_LISTS.flatMap((x) => filled(v, x))) s += num(val(l, 'AMOUNT'));
-  for (const i of INV_LISTS.flatMap((x) => filled(v, x))) for (const a of filled(i, 'ACCOUNTINGALLOCATIONS.LIST')) s += num(val(a, 'AMOUNT'));
+  for (const l of ledgerNodes(v)) s += num(val(l, 'AMOUNT'));
+  for (const i of stockNodes(v)) for (const a of filled(i, 'ACCOUNTINGALLOCATIONS.LIST')) s += num(val(a, 'AMOUNT'));
   return round2(s) || 0;
 }
 
@@ -178,13 +201,13 @@ function statutoryOf(v: XmlNode): Statutory | undefined {
 
 /** A voucher node as the console shows it and the read-back compares it. */
 export function parseVoucherNode(v: XmlNode): ParsedVoucher {
-  const ledgers: ParsedLedgerLine[] = LEDGER_LISTS.flatMap((x) => filled(v, x)).map((l) => ({
+  const ledgers: ParsedLedgerLine[] = ledgerNodes(v).map((l) => ({
     ledger: val(l, 'LEDGERNAME'),
     amount: num(val(l, 'AMOUNT')),
     party: val(l, 'ISPARTYLEDGER') === 'Yes',
     bills: filled(l, 'BILLALLOCATIONS.LIST').map((b) => ({ name: val(b, 'NAME'), type: val(b, 'BILLTYPE'), amount: num(val(b, 'AMOUNT')) })),
   }));
-  const stock: ParsedStockLine[] = INV_LISTS.flatMap((x) => filled(v, x)).map((i) => {
+  const stock: ParsedStockLine[] = stockNodes(v).map((i) => {
     const m = /(-?[\d.]+)\s+(\S+)/.exec(val(i, 'ACTUALQTY'));
     const qty = m ? Number(m[1]) : 0;
     // On a sale and a Stock Journal's out list stock leaves; a purchase, a credit note and the in list bring it in.
@@ -225,15 +248,26 @@ export function voucherTotal(p: ParsedVoucher) {
   return round2(p.stock.filter((s) => s.amount > 0).reduce((s, l) => s + l.amount, 0) || p.stock.reduce((s, l) => s + Math.abs(l.amount), 0));
 }
 
-/** Comparison key: order of lines does not matter, narration does not count. */
+/**
+ * Comparison key: order of lines does not matter, narration does not count, nor do the capitals of a voucher type, ledger or item
+ * (Tally ignores case, and answers with its own spelling of a name sent before its list was read). An "On Account" allocation does not count either:
+ * it ties the amount to no bill, as a line with no allocation does, and TallyPrime adds one of the line's whole amount to a
+ * bill-wise ledger line sent without any (measured 8 Dec 2026, TALLY-DATA-CHECK section 6j: a credit note's discount line, so the
+ * read-back saw a change that was not there). The line's amount and every named bill are still compared.
+ * A named bill counts by its name and amount, whether "Agst Ref" or "New Ref": TallyPrime keeps an Agst Ref only to a bill that comes
+ * before the voucher in its own order (date, then entry) and turns one to a later bill into a New Ref of the same name, which it nets
+ * into that bill all the same (measured 18 Dec 2026, M-11: a credit note made at 2:17 pm set against a sale made at 3 pm; the bill's
+ * opening is the note's credit, its closing the sale less both). Which of the two Tally kept is its order, not a change.
+ */
 export function voucherKey(p: ParsedVoucher) {
-  const bills = (b: ParsedLedgerLine['bills']) => [...b].map((x) => `${x.type}|${x.name}|${round2(x.amount)}`).sort();
+  const billType = (t: string) => (/^(agst|new) ref$/.test(t.trim().toLowerCase()) ? 'ref' : t.trim().toLowerCase());
+  const bills = (b: ParsedLedgerLine['bills']) => [...b].filter((x) => billType(x.type) !== 'on account').map((x) => `${billType(x.type)}|${x.name}|${round2(x.amount)}`).sort();
   return JSON.stringify({
-    t: p.voucherType,
+    t: p.voucherType.toLowerCase(),
     n: p.number,
     d: p.date,
-    l: [...p.ledgers].map((l) => [l.ledger, round2(l.amount), bills(l.bills)]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
-    s: [...p.stock].map((s) => [s.item, s.qty, round2(s.amount)]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+    l: [...p.ledgers].map((l) => [l.ledger.toLowerCase(), round2(l.amount), bills(l.bills)]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+    s: [...p.stock].map((s) => [s.item.toLowerCase(), s.qty, round2(s.amount)]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
   });
 }
 

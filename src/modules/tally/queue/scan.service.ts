@@ -9,12 +9,13 @@ import { AlertsService } from '../alerts/alerts.service';
 import { parseRef, refOf, VIEW_ROUNDS } from '../domain/rules';
 import { buildFor } from '../domain/vouchers';
 import type { AnyDoc, CustomerRow, TallyJobKind } from '../domain/types';
-import { JobSource, OwnerReaderService, PAGE, SOURCES, sourceOf } from '../sources/owner-reader.service';
+import { JobSource, OwnerReaderService, PAGE, SCAN_PAGE, SOURCES, sourceOf } from '../sources/owner-reader.service';
 import { LockOptions, withCompanyLock } from './company-lock';
-import { LatestJob, QueueContext, QueueService, UNBUILT_PAGES } from './queue.service';
+import { LatestJob, QueueContext, QueueDecision, QueueService, UNBUILT_PAGES } from './queue.service';
 import { NightlyService } from '../console/nightly.service';
 import { ReadsService } from '../reads/reads.service';
 import { GroupWriteBackService } from '../writeback/group-write-back.service';
+import { NIL_UUID } from '../../../common/utils/uuidv7.util';
 
 type Db = Prisma.TransactionClient;
 type MasterKind = 'LEDGER_CUSTOMER' | 'LEDGER_SUPPLIER' | 'STOCK_ITEM';
@@ -23,6 +24,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const SCAN_WINDOW_DAYS = 7;
 /** Read whole on every round, before the documents. */
 const MASTER_KINDS: MasterKind[] = ['LEDGER_CUSTOMER', 'LEDGER_SUPPLIER', 'STOCK_ITEM'];
+const isMasterKind = (k: TallyJobKind) => (MASTER_KINDS as TallyJobKind[]).includes(k);
 /** The order a round works in: masters, then each document view. A sweep's position is one of these and a row in it. */
 const ORDER: TallyJobKind[] = [...MASTER_KINDS, ...SOURCES.map((s) => s.kind).filter((k) => !(MASTER_KINDS as TallyJobKind[]).includes(k))];
 /** A round's lease on its company: renewed at least this often, lost to another round once it has passed. */
@@ -82,6 +84,17 @@ class LeaseLost extends Error {
   }
 }
 
+/**
+ * 0.2.0 step 4-1: TALLY_RENAME_WAIT_MINUTES, 1 to 1440, default 10. Unset, empty or out of range: the default, as the alert
+ * settings read theirs (alert-settings.ts).
+ */
+export function renameWaitMinutes(config: Pick<ConfigService, 'get'>): number {
+  const raw = config.get<string>('TALLY_RENAME_WAIT_MINUTES');
+  if (raw === undefined || raw === null || String(raw).trim() === '') return 10;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 1440 ? n : 10;
+}
+
 /** An owner's view could not be read: that view is skipped for this round, and said (viewFails). */
 class OwnerUnreadable extends Error {
   constructor(message: string, readonly code: string) {
@@ -97,7 +110,7 @@ class OwnerUnreadable extends Error {
  * - the sweep, nightly at 02:30 India time and at once when the sync start is moved back, reads every document from the sync
  *   start; the nightly check starts after the 02:30 one.
  * Every owner read happens with no lock held. Only a page's rows that need a job take the company's advisory lock, for a
- * short transaction that reads the latest jobs again and decides and creates under it, so the agent's results and a person's
+ * short transaction that reads the latest jobs again and decides and creates under it, so the connector's results and a person's
  * steps are never kept waiting behind a cross-database read. A round holds a lease on its company (tally_scan_states), so a
  * second pod skips the round instead of scanning the same company; a sweep records its position with each page, in the
  * same transaction, and resumes from there after a stop instead of starting again.
@@ -114,6 +127,8 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly enabled: boolean;
   private readonly everyMs: number;
   private readonly sweepAfterMinutes: number;
+  /** 0.2.0 step 4-1: how long the bill's rename waits for compliance's number, IRN and e-Way Bill after Tally numbered it (renameKeys). */
+  private readonly renameWaitMs: number;
   private timer?: NodeJS.Timeout;
   private running = false;
   private readonly lastError = new Map<string, string | null>();
@@ -131,6 +146,7 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
     this.enabled = config.get<string>('TALLY_SCAN_ENABLED', 'true') !== 'false';
     this.everyMs = Number(config.get<string>('TALLY_SCAN_EVERY_MS', '60000'));
     this.sweepAfterMinutes = Number(config.get<string>('TALLY_SWEEP_AFTER_MINUTES_IST', '150'));
+    this.renameWaitMs = renameWaitMinutes(config) * 60_000;
   }
 
   onApplicationBootstrap() {
@@ -249,7 +265,7 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
       if (sweep) {
         const st = await this.prisma.tallyScanState.findUnique({ where: { companyId_mode: { companyId: conn.companyId, mode: conn.mode } } });
         const resumes = !!st && st.sweepDay === tag && !st.sweepDoneAt && !!st.sweepKind && st.sweepFrom?.getTime() === from.getTime();
-        if (resumes) start = { sweepKind: st!.sweepKind as TallyJobKind, sweepAfterAt: st!.sweepAfterAt, sweepAfterId: st!.sweepAfterId ?? '' };
+        if (resumes) start = { sweepKind: st!.sweepKind as TallyJobKind, sweepAfterAt: st!.sweepAfterAt, sweepAfterId: st!.sweepAfterId ?? NIL_UUID };
         else await this.renew(r, { sweepDay: tag, sweepFrom: from, sweepKind: ORDER[0], sweepAfterAt: null, sweepAfterId: null, sweepDoneAt: null, ...(tag === NOW_TAG ? { sweepNow: true } : {}) });
       }
       // Masters first (business logic section 1): every one, on every round; then each document view
@@ -258,7 +274,7 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
         const after = start && k === start.sweepKind ? start : null;
         r.visited.add(k);
         try {
-          if ((MASTER_KINDS as TallyJobKind[]).includes(k)) await this.scanMasters(ctx, r, k as MasterKind, after?.sweepAfterId ?? '');
+          if ((MASTER_KINDS as TallyJobKind[]).includes(k)) await this.scanMasters(ctx, r, k as MasterKind, after?.sweepAfterId ?? NIL_UUID);
           else await this.scanSource(ctx, r, k, from, after?.sweepAfterAt ? { at: after.sweepAfterAt, id: after.sweepAfterId } : null);
         } catch (err) {
           if (err instanceof LeaseLost) throw err;
@@ -330,9 +346,9 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
       const { rows, plan } = await this.read(ctx, r, kind, () => this.owners.headerPage(kind, ctx.conn.companyId, from, after));
       if (!rows.length) break;
       const last = rows[rows.length - 1];
-      after = { at: last.at, id: last[idCol] };
+      after = { at: last.changed_at, id: last[idCol] };
       await this.applyRows(ctx, r, plan, { sweepKind: kind, sweepAfterAt: after.at, sweepAfterId: after.id });
-      if (rows.length < PAGE) break;
+      if (rows.length < SCAN_PAGE) break;
     }
   }
 
@@ -416,17 +432,46 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
    */
   async plan(ctx: QueueContext, kind: TallyJobKind, rows: any[]): Promise<PagePlan | null> {
     const { companyId } = ctx.conn;
-    let keys: Map<string, string> | undefined;
-    if (kind === 'SALES') keys = await this.owners.salesKeys(companyId, rows.map((r) => r.doc_id), new Map(rows.map((r) => [r.doc_id, r.doc_no])));
+    const settling = kind === 'SALES' || kind === 'CREDIT_NOTE' ? new Set<string>() : undefined;
+    const keys = await this.owners.ownerKeys(kind, companyId, rows, settling);
     const sources = rows.map((r) => this.owners.toSource(kind, r, keys?.get(r.doc_id)));
-    const latest = await this.queue.readLatest(this.prisma, ctx.conn, sources.map((s) => refOf(s.kind, s.docId)));
+    const latest = await this.queue.readLatest(this.prisma, ctx.conn, sources.map((s) => refOf(ctx.conn.companyId, s.kind, s.docId)));
+    if (settling) await this.renameKeys(ctx, sources, latest, settling);
     const isLedger = kind === 'LEDGER_CUSTOMER' || kind === 'LEDGER_SUPPLIER';
     const baselines = isLedger ? await this.baselines(this.prisma, ctx, sources) : new Map<string, string>();
     const todo = this.decideRows(ctx, kind, rows, sources, latest, baselines);
     if (!todo.length) return null;
     const docs = await this.owners.loadDocs(ctx.book, kind, todo.map((t) => t.row));
-    await this.queue.readParents(ctx, todo.map((t) => ({ doc: docs.get(t.src.docId), action: t.action })));
+    await this.queue.readParents(ctx, todo.map((t) => ({ doc: docs.get(t.src.docId), action: t.action === 'TAKE_BACK' ? 'ALTER' : t.action })));
     return { kind, rows: todo.map((t) => t.row), sources: todo.map((t) => t.src), docs, baselines };
+  }
+
+  /**
+   * 0.2.0 step 4-1 (TALLY-NUMBERS-AND-IDS): the bill's rename. A sale or credit note whose CREATE went without a number (Tally numbers
+   * its type) went with its bill named by the document id (T0: an empty bill name is refused). Once Tally's number is read back
+   * (tallyNumber), one follow-up alteration renames the bill to it and carries the IRN, Ack and e-Way Bill compliance made with that
+   * number, and VOUCHERNUMBER unchanged: `|N:<number>` joins the key, so decide makes it an ALTER. While compliance still works on
+   * the document (settling: its number, IRN or e-Way Bill pending), and for at most TALLY_RENAME_WAIT_MINUTES after the number, it
+   * waits (renameWait), so one alteration carries everything; after that it goes without them, and their arrival alters it again.
+   * Once queued, the suffix stays on every later key, so it is never made twice; a number later changed in Tally changes nothing here
+   * (tallyNumber is never overwritten: reconcile raises it). A brought-in document, or one the ERP numbered, has nothing to rename.
+   * 0.2.0 step 5-1: nor has one whose number from Tally lacks its own financial year as a suffix (queue.service.ts renameNumbers): its
+   * bill keeps the document id, as a number is unique only within its year.
+   */
+  private async renameKeys(ctx: QueueContext, sources: JobSource[], latest: Map<string, LatestJob>, settling: Set<string>) {
+    const numbered = await this.queue.renameNumbers(this.prisma, ctx.conn, sources.map((s) => refOf(ctx.conn.companyId, s.kind, s.docId)));
+    for (const s of sources) {
+      const ref = refOf(ctx.conn.companyId, s.kind, s.docId);
+      const n = numbered.get(ref);
+      if (!n) continue;
+      const suffix = `|N:${n.number}`;
+      const queued = latest.get(ref)?.key.endsWith(suffix) ?? false;
+      if (!queued && settling.has(s.docId) && ctx.now.getTime() < (n.at ?? ctx.now).getTime() + this.renameWaitMs) {
+        s.renameWait = true;
+        continue;
+      }
+      s.key += suffix;
+    }
   }
 
   /**
@@ -440,26 +485,28 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
     const { companyId } = ctx.conn;
     const res = await withCompanyLock(this.prisma, companyId, async (db) => {
       await this.queue.refreshContext(db, ctx);
-      await this.queue.loadLatest(db, ctx, plan.sources.map((s) => refOf(s.kind, s.docId)));
+      await this.queue.loadLatest(db, ctx, plan.sources.map((s) => refOf(ctx.conn.companyId, s.kind, s.docId)));
       const todo = this.decideRows(ctx, plan.kind, plan.rows, plan.sources, ctx.latest, plan.baselines);
-      for (const t of todo) await this.queue.createFor(db, ctx, t.src, t.action, plan.docs.get(t.src.docId) ?? null);
+      for (const t of todo) await this.queue.act(db, ctx, t.src, t.action, plan.docs.get(t.src.docId) ?? null);
       await this.progress(r, cursor, db);
     }, PAGE_LOCK);
     if (!res.ran) throw new Error('company lock not taken');
   }
 
-  /** Decide each row (demo syncOutbox): CREATE, ALTER, CANCEL or nothing, against `latest`. */
+  /** Decide each row (demo syncOutbox): CREATE, ALTER, CANCEL, a cancel taken back (0.2.0 piece 13a) or nothing, against `latest`. */
   private decideRows(ctx: QueueContext, kind: TallyJobKind, rows: any[], sources: JobSource[], latest: Map<string, LatestJob>, baselines: Map<string, string>) {
     const isLedger = kind === 'LEDGER_CUSTOMER' || kind === 'LEDGER_SUPPLIER';
-    const todo: { src: JobSource; row: any; action: 'CREATE' | 'ALTER' | 'CANCEL' }[] = [];
+    const todo: { src: JobSource; row: any; action: QueueDecision }[] = [];
     for (let i = 0; i < sources.length; i++) {
       const src = sources[i];
-      const ref = refOf(src.kind, src.docId);
+      const ref = refOf(ctx.conn.companyId, src.kind, src.docId);
       const prev = latest.get(ref);
       // A ledger that came with the book: in Tally already, wherever the sync start is moved
       const preBaseline = (isLedger || kind === 'STOCK_ITEM') && src.at <= ctx.conn.baselineAt;
-      // A document brought in from Tally is linked whatever its date (demo syncOutbox: `s.at < start && !s.origin`)
-      if (!preBaseline && src.at < ctx.conn.syncStart && src.tallyMasterId == null) continue;
+      // A document brought in from Tally is linked whatever its date (demo syncOutbox: `s.at < start && !s.origin`). A document is
+      // compared by when it last changed (0.2.0 piece 12): one created before the sync start and made ready after it is no longer skipped
+      // for ever. A master by its own time
+      if (!preBaseline && (isMasterKind(kind) ? src.at : src.changedAt ?? src.at) < ctx.conn.syncStart && src.tallyMasterId == null) continue;
       if (kind === 'STOCK_ITEM' && preBaseline) continue;
       // A customer whose change was taken back (or changed again) while its alteration waits: superseded at the end of the
       // round (demo syncOutbox, findTakenBack), never replaced by another alteration here; the next round queues afresh
@@ -478,13 +525,13 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
   private async baselines(db: Db | PrismaService, ctx: QueueContext, sources: JobSource[]): Promise<Map<string, string>> {
     const older = sources.filter((s) => s.at <= ctx.conn.baselineAt);
     if (!older.length) return new Map();
-    const refs = older.map((s) => refOf(s.kind, s.docId));
+    const refs = older.map((s) => refOf(ctx.conn.companyId, s.kind, s.docId));
     const rows = await db.tallyMasterBaseline.findMany({ where: { companyId: ctx.conn.companyId, ref: { in: refs } }, take: refs.length });
     const out = new Map(rows.map((r) => [r.ref, r.key]));
-    const missing = older.filter((s) => !out.has(refOf(s.kind, s.docId)));
+    const missing = older.filter((s) => !out.has(refOf(ctx.conn.companyId, s.kind, s.docId)));
     if (missing.length) {
-      await db.tallyMasterBaseline.createMany({ data: missing.map((s) => ({ companyId: ctx.conn.companyId, ref: refOf(s.kind, s.docId), key: s.key, recordedAt: ctx.now })), skipDuplicates: true });
-      const stored = await db.tallyMasterBaseline.findMany({ where: { companyId: ctx.conn.companyId, ref: { in: missing.map((s) => refOf(s.kind, s.docId)) } }, take: missing.length });
+      await db.tallyMasterBaseline.createMany({ data: missing.map((s) => ({ companyId: ctx.conn.companyId, ref: refOf(ctx.conn.companyId, s.kind, s.docId), key: s.key, recordedAt: ctx.now })), skipDuplicates: true });
+      const stored = await db.tallyMasterBaseline.findMany({ where: { companyId: ctx.conn.companyId, ref: { in: missing.map((s) => refOf(ctx.conn.companyId, s.kind, s.docId)) } }, take: missing.length });
       for (const s of stored) out.set(s.ref, s.key);
     }
     return out;
@@ -519,12 +566,12 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
       await this.queue.refreshContext(db, ctx);
       const touched: Pick<TallyJob, 'id' | 'seriesKey' | 'seriesFy' | 'state' | 'action'>[] = [];
       for (const p of [...masters, plan]) {
-        await this.queue.loadLatest(db, ctx, p.sources.map((s) => refOf(s.kind, s.docId)));
+        await this.queue.loadLatest(db, ctx, p.sources.map((s) => refOf(ctx.conn.companyId, s.kind, s.docId)));
         for (const t of this.decideRows(ctx, p.kind, p.rows, p.sources, ctx.latest, p.baselines)) {
-          const job = await this.queue.createFor(db, ctx, t.src, t.action, p.docs.get(t.src.docId) ?? null);
+          const job = await this.queue.act(db, ctx, t.src, t.action, p.docs.get(t.src.docId) ?? null);
           if (job) touched.push(job);
           // A cancel that withdrew its CREATE (D-N10) made no job: what waited for that CREATE, and its series, are looked at again
-          const latest = ctx.latest.get(refOf(t.src.kind, t.src.docId));
+          const latest = ctx.latest.get(refOf(ctx.conn.companyId, t.src.kind, t.src.docId));
           if (!job && t.action === 'CANCEL' && latest?.state === 'WITHDRAWN') touched.push({ id: latest.id, seriesKey: null, seriesFy: null, state: 'WITHDRAWN', action: 'CREATE' });
         }
       }
@@ -555,7 +602,7 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
     const latest = await this.queue.readLatest(this.prisma, ctx.conn, [...refs]);
     const plans: PagePlan[] = [];
     for (const kind of MASTER_KINDS) {
-      const ids = [...refs].filter((r) => !latest.has(r)).map(parseRef).filter((r): r is NonNullable<typeof r> => !!r && r.kind === kind).map((r) => r.docId).slice(0, EVENT_IDS);
+      const ids = [...refs].filter((r) => !latest.has(r)).map((r) => parseRef(r, ctx.conn.companyId)).filter((r): r is NonNullable<typeof r> => !!r && r.kind === kind).map((r) => r.docId).slice(0, EVENT_IDS);
       if (!ids.length) continue;
       const rows = await this.owners.headersByIds(kind, ctx.conn.companyId, ids);
       const p = rows.length ? await this.plan(ctx, kind, rows) : null;
@@ -628,6 +675,6 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
     if (!still.length) return;
     await db.tallyJob.updateMany({ where: { id: { in: still.map((t) => t.id) }, state: { in: ['QUEUED', 'HELD'] } }, data: { state: 'SUPERSEDED', heldReason: null } });
     await db.tallyAttempt.createMany({ data: still.map((t) => ({ jobId: t.id, outcome: 'NOT_SENT', text: 'The change was taken back, or changed again, before it was sent.', at: ctx.now })) });
-    for (const t of still) ctx.latest.delete(refOf('LEDGER_CUSTOMER', t.docId));
+    for (const t of still) ctx.latest.delete(refOf(ctx.conn.companyId, 'LEDGER_CUSTOMER', t.docId));
   }
 }

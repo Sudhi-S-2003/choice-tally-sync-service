@@ -1,16 +1,22 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
+import { AlertsService } from '../alerts/alerts.service';
 import { Prisma, TallyConnection, TallyDifference, TallyFoundBy, TallyJob, TallyVoucherLink } from '@prisma/client';
 import { parsedOf, statutoryOfJob } from '../console/presenters';
 import { round2 } from '../domain/calc';
-import { isStatutory, sameStatutory, sameVoucher, StatutoryDiff, statutoryDiffs } from '../domain/reconcile';
+import { isStatutory, numberDiffs, sameStatutory, sameVoucher, StatutoryDiff, statutoryDiffs } from '../domain/reconcile';
 import { businessDateOf, businessToday, fromDbDate, toDbDate } from '../../../common/utils/date.util';
 import { CONFIRMED_STATES, OPEN_DIFFERENCE_STATES, PENDING_STATES } from '../domain/rules';
+import { noDocumentReason } from '../domain/bring-in';
+import { defaultMapping } from '../domain/mapping';
+import type { MappingData, Standing } from '../domain/types';
 import type { TallyJobState } from '../domain/types';
 import { MasterCheck, MasterValues, sentValues } from '../domain/masters';
 import type { ExportedVoucher, VoucherMark } from '../domain/tally-reply';
 import { ParsedVoucher, voucherKey, voucherTotal } from '../domain/xml';
 import { markDirty } from '../pull/day-marks';
 import { EffectsService } from '../pull/effects.service';
+import { OutcomesService } from '../outcomes/outcomes.service';
+import { PrismaService } from '../../../infrastructure/database/prisma.service';
 
 type Db = Prisma.TransactionClient;
 export type ReadConn = Pick<TallyConnection, 'companyId' | 'mode' | 'syncStart' | 'epoch' | 'epochFloor'>;
@@ -62,7 +68,18 @@ export interface Considered {
  */
 @Injectable()
 export class ReconcileService {
-  constructor(private readonly effects: EffectsService) {}
+  constructor(
+    private readonly effects: EffectsService,
+    // The system alert on every difference (D2-49, piece 11). Absent only in tests that build the service by hand
+    @Optional() private readonly alerts?: AlertsService,
+    // Tells a document's owner that a person cancelled or deleted its voucher in Tally. As above
+    @Optional() private readonly outcomes?: OutcomesService,
+  ) {}
+
+  /** A difference of ours closed (accepted, re-sent, resolved, put back in Tally): its system alert resolved, in the same transaction. */
+  async differenceClosed(db: Db, d: TallyDifference, closedAs: string, at: Date): Promise<void> {
+    await this.alerts?.difference(db, d, 'RESOLVED', at, closedAs);
+  }
 
   // ---------------------------------------------------------------------------
   // Whose voucher is it
@@ -82,6 +99,29 @@ export class ReconcileService {
       for (const r of rows) out.set(r.remoteId, r.ref);
     }
     return out;
+  }
+
+  /** Where Tally has the voucher of each of these documents, as last read. A document with no voucher there yet is not listed. */
+  async standings(db: Db | PrismaService, conn: Pick<ReadConn, 'companyId' | 'mode'>, refs: string[]): Promise<Map<string, Standing>> {
+    if (!refs.length) return new Map();
+    // One sent again after a deletion has its old voucher and the new one: the one that is there counts
+    const links = await db.tallyVoucherLink.findMany({
+      where: { companyId: conn.companyId, mode: conn.mode, ref: { in: refs } },
+      orderBy: [{ epoch: 'asc' }, { deleted: 'desc' }],
+      take: refs.length * JOBS_PER_REF,
+      select: { ref: true, cancelled: true, deleted: true },
+    });
+    return new Map(links.map((l) => [l.ref!, l.deleted ? 'REMOVED' : l.cancelled ? 'CANCELLED' : 'IN_TALLY']));
+  }
+
+  /**
+   * A voucher of ours read from Tally that a person cancelled there, or put back: told to its document's owner. Not for the app's own
+   * cancel, nor for one whose number is not told yet (voucher.numbered says it is there).
+   */
+  private async stood(db: Db, conn: ReadConn, job: TallyJob, was: Standing | undefined, link: TallyVoucherLink, now: Date): Promise<void> {
+    const is: Standing = link.cancelled ? 'CANCELLED' : 'IN_TALLY';
+    if (is === (was ?? 'IN_TALLY') || job.action === 'CANCEL' || (job.action === 'CREATE' && job.voucherNo === null && !job.numberedAt)) return;
+    await this.outcomes?.standing(db, job, is, now);
   }
 
   /** The job a document's voucher is judged by: the latest that reached Tally (it carries Tally's id), else the latest. */
@@ -177,6 +217,15 @@ export class ReconcileService {
     if (ids.length) await db.tallyOwnChange.createMany({ data: ids.map((alterId) => ({ companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, alterId })), skipDuplicates: true });
   }
 
+  /**
+   * The master counter's change numbers of our own ledger and item pushes (0.2.0 step 5-5), as their read-back shows them: a span of the
+   * master counter made only of these moves the masters-by-change-number cursor with no read.
+   */
+  async ownMasterChanges(db: Db, conn: Pick<ReadConn, 'companyId' | 'mode' | 'epoch'>, alterIds: (number | bigint | null | undefined)[]): Promise<void> {
+    const ids = [...new Set(alterIds.filter((a): a is number | bigint => a != null && Number(a) > 0).map((a) => BigInt(a)))];
+    if (ids.length) await db.tallyOwnMasterChange.createMany({ data: ids.map((alterId) => ({ companyId: conn.companyId, mode: conn.mode, epoch: conn.epoch, alterId })), skipDuplicates: true });
+  }
+
   /** Keeps what Tally holds now, by its id in this epoch, unless a newer change is already kept. Marks both days. */
   private async save(
     db: Db, conn: ReadConn, v: ExportedVoucher, x: { ref: string | null; remoteId: string | null; foreignRef: string | null; mark: VoucherMark | null }, now: Date, before: TallyVoucherLink | null,
@@ -248,9 +297,12 @@ export class ReconcileService {
     if (open) {
       // Half brought in, or being brought in now: the owners hold what was found, so it stays as it is
       if (open.state === 'OPEN' && (!open.bringInUntil || open.bringInUntil <= now)) {
+        // 0.2.0 step 5-6: an entry moved to another voucher type in Tally takes that type's reason (or none)
+        const retyped = kind === 'DIRECT' && open.voucherType.trim().toLowerCase() !== parsed.voucherType.trim().toLowerCase();
         await db.tallyDifference.updateMany({
           where: { id: open.id, state: 'OPEN', bringInUntil: open.bringInUntil },
           data: {
+            ...(retyped ? { refusedReason: await this.typeReason(db, conn.companyId, parsed.voucherType) } : {}),
             voucherType: parsed.voucherType, number: parsed.number, date: toDbDate(parsed.date), party: parsed.party, tally: parsed as unknown as Prisma.InputJsonValue, ...(kind === 'EDITED' ? { cause, statutory } : {}),
             ...(extra.waitingJobId ? { waitingJobId: extra.waitingJobId, agreed: (extra.agreed ?? undefined) as unknown as Prisma.InputJsonValue } : {}),
           },
@@ -273,10 +325,26 @@ export class ReconcileService {
         companyId: conn.companyId, mode: conn.mode, kind, voucherLinkId: link.id, jobRef: job?.ref ?? null, docNo: job?.docNo ?? null, voucherType: parsed.voucherType,
         number: parsed.number, date: toDbDate(parsed.date), party: parsed.party, foundAt: now, foundBy, tally: parsed as unknown as Prisma.InputJsonValue, cause, statutory,
         ...(extra.agreed ? { agreed: extra.agreed as unknown as Prisma.InputJsonValue } : {}), waitingJobId: extra.waitingJobId ?? null,
+        // 0.2.0 step 5-6: an entry of a voucher type the app has no document for says so from the start, never only after a click
+        ...(kind === 'DIRECT' ? { refusedReason: await this.typeReason(db, conn.companyId, parsed.voucherType) } : {}),
       },
     });
     await this.effects.sync(db, d, link, app);
+    // D2-49: a system alert to supervisors on every difference raised, written with it
+    await this.alerts?.difference(db, d, 'RAISED', now);
     return true;
+  }
+
+  /**
+   * Why an entry typed in Tally in this voucher type cannot be brought in (noDocumentReason), or null: against the company's mapped
+   * types (its tally_mappings row by its key, the defaults where it has none). Only when a DIRECT difference is raised or retyped.
+   */
+  async typeReason(db: Db, companyId: string, voucherType: string): Promise<string | null> {
+    const row = await db.tallyMapping.findUnique({ where: { companyId }, select: { voucherTypes: true } });
+    const d = defaultMapping(companyId).voucherTypes;
+    const v = row?.voucherTypes;
+    const types: MappingData['voucherTypes'] = v && typeof v === 'object' && !Array.isArray(v) ? { ...d, ...(v as object) } : d;
+    return noDocumentReason(voucherType, types);
   }
 
   /**
@@ -286,9 +354,12 @@ export class ReconcileService {
    * its lines.
    */
   private async checkOurs(db: Db, conn: ReadConn, v: ExportedVoucher, job: TallyJob, link: TallyVoucherLink, foundBy: TallyFoundBy, now: Date): Promise<boolean> {
+    const given = await this.tallyGaveNumber(db, conn, job);
     const law = (j: TallyJob) => {
       const s = statutoryOfJob(j);
-      return statutoryDiffs(s.sent, v.parsed.statutory, { whole: s.whole });
+      // 0.2.0 step 4-1: the number Tally gave, or the one a person accepted since, against the number it holds now
+      const held = given == null ? null : ((j.compareTo as unknown as ParsedVoucher | null)?.number ?? given);
+      return [...statutoryDiffs(s.sent, v.parsed.statutory, { whole: s.whole }), ...(j.action === 'CANCEL' ? [] : numberDiffs(held, v.parsed.number))];
     };
     const asSaid = (j: TallyJob) => {
       const expected = parsedOf(j);
@@ -307,6 +378,22 @@ export class ReconcileService {
   }
 
   /**
+   * 0.2.0 step 4-1: the number Tally gave a sale or credit note whose CREATE went without one (its tallyNumber, read back), or null:
+   * one the ERP numbered (compared by sameVoucher), brought in (its number is Tally's own), or not numbered yet. Changed in Tally
+   * afterwards, it is a statutory difference (numberDiffs): compliance made the IRN and the e-way bill with it, and the number here is
+   * never overwritten. One look-up by the latest-job-per-document index, for an alteration or a cancel of the document.
+   */
+  private async tallyGaveNumber(db: Db, conn: Pick<ReadConn, 'companyId' | 'mode'>, job: TallyJob): Promise<string | null> {
+    if ((job.kind !== 'SALES' && job.kind !== 'CREDIT_NOTE') || job.broughtIn) return null;
+    const create = job.action === 'CREATE' ? job : await db.tallyJob.findFirst({
+      where: { companyId: conn.companyId, mode: conn.mode, ref: job.ref, action: 'CREATE', state: { not: 'SUPERSEDED' } },
+      orderBy: { seq: 'desc' },
+      select: { voucherNo: true, tallyNumber: true, broughtIn: true },
+    });
+    return create && create.voucherNo == null && !create.broughtIn ? create.tallyNumber : null;
+  }
+
+  /**
    * Tally holds this one as the app has it: what was open about it (an edit undone there, a voucher that is there again) is closed
    * with a note that says so, its effect on the app's figures with it, and the app's change that waited for it goes on. The closed
    * difference keeps Tally's version of now, so the same edit made again is a new one. An IRN or e-way bill that differed stays open
@@ -317,7 +404,8 @@ export class ReconcileService {
     let left = 0;
     for (const d of open) {
       const law = (d.statutory ?? []) as unknown as StatutoryDiff[];
-      if (d.cause === 'STATUTORY' && !law.every((x) => !!v.parsed.statutory && x.field in v.parsed.statutory)) {
+      // A voucher number (0.2.0 step 4-1) is always carried by a whole voucher
+      if (d.cause === 'STATUTORY' && !law.every((x) => x.field === 'voucherNumber' || (!!v.parsed.statutory && x.field in v.parsed.statutory))) {
         left++;
         continue;
       }
@@ -327,6 +415,7 @@ export class ReconcileService {
       });
       if (!res.count) continue;
       await this.effects.remove(db, d.id);
+      await this.differenceClosed(db, d, 'PUT_BACK', now);
       if (!d.waitingJobId) continue;
       const freed = await db.tallyJob.updateMany({ where: { id: d.waitingJobId, state: 'HELD', errorCode: 'CHANGED_IN_TALLY' }, data: { state: 'QUEUED', heldReason: null, errorCode: null, errorText: null } });
       if (freed.count) await db.tallyAttempt.create({ data: { jobId: d.waitingJobId, outcome: 'RETRY', text: 'Changed back in Tally to what was agreed: in line again, compared before it is sent.', at: now } });
@@ -366,10 +455,12 @@ export class ReconcileService {
       }
       const ours = await this.jobOf(db, conn, ourRef);
       const prior = link ? null : await this.priorLink(db, conn, v);
+      const was = (await this.standings(db, conn, [ourRef])).get(ourRef);
       const kept = await this.save(db, conn, v, { ref: ourRef, remoteId: v.remoteId, foreignRef: null, mark }, now, link);
       if (prior && prior !== 'PARTLY') await this.carry(db, prior, kept);
       if (!ours) return { opened: 0, link: kept };
       await this.know(db, conn, ours, kept);
+      await this.stood(db, conn, ours, was, kept, now);
       return { opened: (await this.checkOurs(db, conn, v, ours, kept, foundBy, now)) ? 1 : 0, link: kept };
     }
 
@@ -377,6 +468,7 @@ export class ReconcileService {
     const ref = link?.ref ?? (prior && prior !== 'PARTLY' ? prior.ref : null);
     // Before the sync start, and nothing of it is known here: it was in Tally before this service
     if (!link && !prior && v.parsed.date < businessDateOf(conn.syncStart)) return { opened: 0, link: null };
+    const was = ref ? (await this.standings(db, conn, [ref])).get(ref) : undefined;
     const kept = await this.save(db, conn, v, { ref, remoteId: null, foreignRef: v.remoteId, mark }, now, link);
     if (prior && prior !== 'PARTLY') await this.carry(db, prior, kept);
     if (prior === 'PARTLY') return { opened: (await this.raise(db, conn, kept, 'IDENTITY_MISMATCH', null, foundBy, v.parsed, now)) ? 1 : 0, link: kept };
@@ -385,6 +477,7 @@ export class ReconcileService {
       const brought = await this.jobOf(db, conn, ref);
       if (!brought) return { opened: 0, link: kept };
       await this.know(db, conn, brought, kept);
+      await this.stood(db, conn, brought, was, kept, now);
       return { opened: (await this.checkOurs(db, conn, v, brought, kept, foundBy, now)) ? 1 : 0, link: kept };
     }
     // Out of the books, or cancelled and never anyone's: nothing to bring in. One already open keeps its difference, without effect
@@ -433,7 +526,9 @@ export class ReconcileService {
     await this.effects.voucherGone(db, link.id);
     const gone = { ...link, deleted: true };
     const job = await this.jobOf(db, conn, link.ref);
-    if (!job || job.action === 'CANCEL' || !['SYNCED', 'VERIFIED', 'DRIFT'].includes(job.state)) return 0;
+    if (!job || job.action === 'CANCEL') return 0;
+    await this.outcomes?.standing(db, job, 'REMOVED', now);
+    if (!['SYNCED', 'VERIFIED', 'DRIFT'].includes(job.state)) return 0;
     if (job.state !== 'DRIFT') await db.tallyJob.updateMany({ where: { id: job.id, state: job.state }, data: { state: 'DRIFT', notCheckedSince: null } });
     return (await this.raise(db, conn, gone, 'DELETED', job, foundBy, link.parsed as unknown as ParsedVoucher, now)) ? 1 : 0;
   }

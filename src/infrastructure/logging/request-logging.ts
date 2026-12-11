@@ -2,7 +2,8 @@ import { FastifyInstance, FastifyRequest } from 'fastify';
 import { LogContext, resolveTraceId, runWithLogContext, safeId } from './log-context';
 import { rootLogger } from './logger.config';
 
-const HEALTH_PATHS = new Set(['/', '/healthz', '/readyz']);
+// The probes and the metrics scrape (N14): repeated every few seconds, never worth a line
+const HEALTH_PATHS = new Set(['/', '/healthz', '/readyz', '/metrics']);
 
 const MAX_LOGGED_PATH = 256;
 

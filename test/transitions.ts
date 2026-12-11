@@ -3,7 +3,7 @@
 // suite prints which of these it has seen, so a move no test makes is seen too. HELD is told by what holds it.
 import { Client } from 'pg';
 
-const AGENT = 'the agent’s report';
+const CONNECTOR = 'the connector’s report';
 const PERSON = 'a person';
 const QUEUE = 'the queue by itself';
 
@@ -16,33 +16,34 @@ export const TRANSITIONS: [string, string, string, string][] = [
   ['NEW', 'HELD:TALLY_STOPPED_ON_IT', QUEUE, 'a newer change of a document Tally stopped on takes its place, with its stops'],
   ['QUEUED', 'HELD', QUEUE, 'its series, its parent or its voucher type holds it'],
   ['HELD', 'QUEUED', QUEUE, 'what it waited for came'],
-  ['QUEUED', 'SENDING', AGENT, 'leased: a look-up first for a change, a cancellation, a ledger or item, and whatever Tally may hold'],
-  ['HELD:TALLY_STOPPED_ON_IT', 'SENDING', AGENT, 'leased once, to be looked up only'],
-  ['QUEUED', 'FAILED', AGENT, 'the hello says Tally is not running, five times'],
+  ['QUEUED', 'SENDING', CONNECTOR, 'leased: a look-up first for a change, a cancellation, a ledger or item, and whatever Tally may hold'],
+  ['HELD:TALLY_STOPPED_ON_IT', 'SENDING', CONNECTOR, 'leased once, to be looked up only'],
+  ['QUEUED', 'FAILED', CONNECTOR, 'the hello says Tally is not running, five times'],
   ['QUEUED', 'SUPERSEDED', QUEUE, 'a newer change of the same document, or the change was taken back'],
   ['HELD', 'SUPERSEDED', QUEUE, 'a newer change of the same document, or the change was taken back'],
   ['HELD:CHANGED_IN_TALLY', 'SUPERSEDED', PERSON, 're-send of the app’s version, or a newer change of the same document'],
   ['HELD:TALLY_STOPPED_ON_IT', 'SUPERSEDED', QUEUE, 'a newer change of the same document, which keeps its stops'],
   ['FAILED', 'SUPERSEDED', QUEUE, 'a newer change of the same document'],
   ['DLQ', 'SUPERSEDED', QUEUE, 'a newer change of the same document (compared again before it is sent)'],
-  ['QUEUED', 'DLQ', QUEUE, 'built again after a name was fixed: another thing is missing'],
+  ['QUEUED', 'DLQ', QUEUE, 'built again after a name was fixed: another thing is missing; or leased for a voucher whose cancellation is final (0.2.0 piece 12a, F-c)'],
+  ['HELD:TALLY_STOPPED_ON_IT', 'DLQ', CONNECTOR, 'leased to be looked up, for a voucher whose cancellation is final (0.2.0 piece 12a, F-c): neither looked up nor sent'],
   ['HELD', 'DLQ', QUEUE, 'built at last: pre-flight finds a problem'],
   ['QUEUED', 'RESOLVED', QUEUE, 'built again: the document no longer needs a voucher'],
   ['HELD', 'RESOLVED', QUEUE, 'built at last: the document no longer needs a voucher'],
-  ['SENDING', 'SYNCED', AGENT, 'read back identical, the statutory fields and the change number with it'],
-  ['SENDING', 'DRIFT', AGENT, 'read back, and it differs: a difference is open'],
-  ['SENDING', 'DLQ', AGENT, 'refused, not applied, not found, changed (a ledger or item), another company, an answer that cannot be used, or the third lost reply'],
-  ['SENDING', 'HELD:TALLY_STOPPED_ON_IT', AGENT, 'Tally stopped while it worked on it, the first time (or its look-up could not be made)'],
-  ['SENDING', 'HELD:CHANGED_IN_TALLY', AGENT, 'someone changed it in Tally since it was last agreed on: nothing is sent'],
-  ['SENDING', 'QUEUED', AGENT, 'Tally away, its backup, a lease that ran out, or sending stopped: in line again, looked up first when it may have gone'],
-  ['SENDING', 'FAILED', AGENT, 'Tally away at the fifth try'],
+  ['SENDING', 'SYNCED', CONNECTOR, 'read back identical, the statutory fields and the change number with it'],
+  ['SENDING', 'DRIFT', CONNECTOR, 'read back, and it differs: a difference is open'],
+  ['SENDING', 'DLQ', CONNECTOR, 'refused, not applied, not found, changed (a ledger or item), another company, an answer that cannot be used, or the third lost reply'],
+  ['SENDING', 'HELD:TALLY_STOPPED_ON_IT', CONNECTOR, 'Tally stopped while it worked on it, the first time (or its look-up could not be made)'],
+  ['SENDING', 'HELD:CHANGED_IN_TALLY', CONNECTOR, 'someone changed it in Tally since it was last agreed on: nothing is sent'],
+  ['SENDING', 'QUEUED', CONNECTOR, 'Tally away, its backup, a lease that ran out, or sending stopped: in line again, looked up first when it may have gone'],
+  ['SENDING', 'FAILED', CONNECTOR, 'Tally away at the fifth try'],
   ['SYNCED', 'VERIFIED', QUEUE, 'a whole night list shows it unchanged'],
   ['SYNCED', 'DRIFT', QUEUE, 'a read differs, or it is gone'],
   ['VERIFIED', 'DRIFT', QUEUE, 'a read differs, or it is gone'],
   ['DRIFT', 'SYNCED', PERSON, 'accepted, resolved or sent again; or Tally holds it as it should again and nothing is open'],
   ['HELD:CHANGED_IN_TALLY', 'SYNCED', PERSON, 'Tally’s version accepted, or resolved with a note: the change is let go, never sent'],
-  ['QUEUED', 'HELD:TALLY_STOPPED_ON_IT', AGENT, 'a stop reported after its lease was lost: it counts all the same'],
-  ['HELD', 'HELD:TALLY_STOPPED_ON_IT', AGENT, 'the same, while it waited for something'],
+  ['QUEUED', 'HELD:TALLY_STOPPED_ON_IT', CONNECTOR, 'a stop reported after its lease was lost: it counts all the same'],
+  ['HELD', 'HELD:TALLY_STOPPED_ON_IT', CONNECTOR, 'the same, while it waited for something'],
   ['FAILED', 'HELD', PERSON, 'a name it uses was fixed: to be built again'],
   ['HELD:CHANGED_IN_TALLY', 'HELD', PERSON, 'a name it uses was fixed: to be built again'],
   ['HELD:TALLY_STOPPED_ON_IT', 'HELD', PERSON, 'a name it uses was fixed: to be built again'],
@@ -57,7 +58,7 @@ export const TRANSITIONS: [string, string, string, string][] = [
   ['HELD', 'WITHDRAWN', QUEUE, 'the same, while it waited for something'],
   ['FAILED', 'WITHDRAWN', QUEUE, 'the same, never sent: Tally was away'],
   ['DLQ', 'WITHDRAWN', QUEUE, 'the same, refused or never built: Tally does not hold it'],
-  ['SENDING', 'WITHDRAWN', AGENT, 'looked up after a lost reply, not in Tally, and cancelled meanwhile: it and its cancel are withdrawn'],
+  ['SENDING', 'WITHDRAWN', CONNECTOR, 'looked up after a lost reply, not in Tally, and cancelled meanwhile: it and its cancel are withdrawn'],
 ];
 
 /** Records every move in a schema of its own, which no suite empties. Append only, so no worker waits for another over it. */

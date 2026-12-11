@@ -1,5 +1,5 @@
 // Per-company names in Tally (demo mapping.ts, tally-mapping.md §2, §3, §5, database-and-seed.md §3.17): exact spelling and
-// spacing matter (`Sales ( I ) Instituitions`). Bank ledgers are never here: their names can hold account numbers.
+// spacing matter (`Sales ( I ) Instituitions`); capitals do not, as Tally ignores case (Names takes Tally's own spelling). Bank ledgers are never here: their names can hold account numbers.
 //
 // One difference from the demo, on purpose (plan section 3): the demo reads a null tallyName as "no name" (mapping.ts:84),
 // but the ERP's null only means "not set", so a customer, supplier or item with no Tally name goes by its ERP name and the
@@ -101,14 +101,46 @@ export const SETTING_LABEL: Record<SettingLedger, string> = {
 const MAX_RENAMES = 10;
 
 /**
+ * Two names are the same Tally master when they match trimmed, with runs of spaces as one, in any case (the inventory service's
+ * tallyNameKey). The ERP's imports tidy extra spaces, so "ITEM (1)  KG" in Tally is "ITEM (1) KG" in the ERP.
+ */
+export const tallyNameKey = (name: string) => tidyName(name).toLowerCase();
+
+/** A name as the ERP's imports keep it: no spaces at the ends, one between words, the capitals as they were. */
+export const tidyName = (name: string) => name.trim().replace(/\s+/g, ' ');
+
+/**
+ * Tally's own names, found by the lower-case name and by tallyNameKey. A name that differs only in capitals comes first; a key that two of
+ * Tally's names share finds neither, so nothing is guessed and pre-flight gives it to a person.
+ */
+export function spellingByKey(names: Iterable<string>): Map<string, string> {
+  const out = new Map<string, string>();
+  const loose = new Map<string, string | null>();
+  for (const n of names) {
+    out.set(n.toLowerCase(), n);
+    const key = tallyNameKey(n);
+    const other = loose.get(key);
+    loose.set(key, other === null || (other && other.toLowerCase() !== n.toLowerCase()) ? null : n);
+  }
+  for (const [key, n] of loose) if (n !== null && !out.has(key)) out.set(key, n);
+  return out;
+}
+
+/**
  * Which Tally name to use (business logic section 2.1): TallyNameOverride first, then the owner's Tally name, then its name;
- * last of all, a rename Tally made (LEDGER_NAME, ITEM_NAME), so older names follow a confirmed rename.
+ * then a rename Tally made (LEDGER_NAME, ITEM_NAME), so older names follow a confirmed rename; last of all, Tally's own
+ * spelling of that name once its list is read (Book.spelling): "GST SALES" goes as the "GST Sales" Tally holds, extra spaces too.
  */
 export class Names {
   private readonly byKey = new Map<string, string>();
+  private readonly renames = new Map<string, string>();
 
-  constructor(private readonly book: Pick<Book, 'mapping' | 'settings' | 'companyId'> & { overrides: NameOverride[] }) {
-    for (const o of book.overrides) this.byKey.set(`${o.subjectKind}:${o.subjectId}`, o.tallyName);
+  constructor(private readonly book: Pick<Book, 'mapping' | 'settings' | 'companyId' | 'spelling'> & { overrides: NameOverride[] }) {
+    for (const o of book.overrides) {
+      this.byKey.set(`${o.subjectKind}:${o.subjectId}`, o.tallyName);
+      // A rename is of a name, not of an id: found whatever its capitals
+      if (o.subjectKind === 'LEDGER_NAME' || o.subjectKind === 'ITEM_NAME') this.renames.set(`${o.subjectKind}:${o.subjectId.toLowerCase()}`, o.tallyName);
+    }
   }
 
   override(kind: string, id: string): string | null {
@@ -118,11 +150,12 @@ export class Names {
   private follow(kind: 'LEDGER_NAME' | 'ITEM_NAME', name: string | null): string | null {
     let out = name;
     for (let i = 0; out && i < MAX_RENAMES; i++) {
-      const next = this.byKey.get(`${kind}:${out}`);
+      const next: string | undefined = this.byKey.get(`${kind}:${out}`) ?? this.renames.get(`${kind}:${out.toLowerCase()}`);
       if (!next || next === out) break;
       out = next;
     }
-    return out;
+    const held = kind === 'LEDGER_NAME' ? this.book.spelling?.ledgers : this.book.spelling?.items;
+    return out ? held?.get(out.toLowerCase()) ?? held?.get(tallyNameKey(out)) ?? out : out;
   }
 
   ledger(name: string | null | undefined): string | null {

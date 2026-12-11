@@ -5,6 +5,7 @@ import { Public } from '../../common/decorators/public.decorator';
 import { SERVICE_METADATA } from '../../common/constants/service.constant';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { RedisService } from '../../infrastructure/cache/redis.service';
+import { KafkaConsumerService } from '../../infrastructure/messaging/kafka-consumer.service';
 
 // Under Kubernetes' default 1 second probe timeout, so the answer is a clean 503 rather than a probe timeout
 const CHECK_TIMEOUT_MS = 800;
@@ -35,11 +36,12 @@ async function check(run: () => PromiseLike<unknown>): Promise<string | null> {
 @Controller()
 export class HealthController {
   private readonly logger = new Logger(HealthController.name);
-  private ready: boolean | null = null;
+  private state: string | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
+    private readonly kafka: KafkaConsumerService,
   ) {}
 
   // Public, so it names only the service. Whole days, so that it never shows when the service last restarted.
@@ -57,30 +59,35 @@ export class HealthController {
   }
 
   @Get('readyz')
-  @ApiOperation({ summary: 'Readiness: PostgreSQL and Redis reachable. The owners’ read databases are not checked: a scan skips one it cannot read.' })
+  @ApiOperation({ summary: 'Readiness: PostgreSQL and Redis reachable. The Kafka consumer is reported (checks.kafka) but never makes a copy unready; the owners’ read databases are not checked: a scan skips one it cannot read.' })
   async readiness(@Res() reply: FastifyReply) {
     const [postgres, redis] = await Promise.all([
       check(() => this.prisma.$queryRaw`SELECT 1`),
       check(() => this.redis.ping()),
     ]);
+    // 0.2.0 step 5-19a: the consumers' state is reported (ok while one is in its group, down otherwise, off when this copy
+    // consumes nothing), and GET /metrics publishes it for the alerts. The verdict stays PostgreSQL and Redis: a broker outage
+    // must not take the API down (deployment-guide.md section 3), and a request's events wait in the outbox for the broker
+    const kafka = this.kafka.readiness();
     const ready = !postgres && !redis;
-    this.logStateChange(ready, postgres, redis);
+    this.logStateChange(ready, postgres, redis, kafka);
 
     reply.code(ready ? 200 : 503).send({
       status: ready ? 'ok' : 'unavailable',
       service: SERVICE_METADATA.name,
-      checks: { postgres: postgres ? 'down' : 'ok', redis: redis ? 'down' : 'ok' },
+      checks: { postgres: postgres ? 'down' : 'ok', redis: redis ? 'down' : 'ok', kafka },
     });
   }
 
   // Probes repeat every few seconds, so only a change is worth a line
-  private logStateChange(ready: boolean, postgres: string | null, redis: string | null) {
-    if (ready === this.ready) return;
-    this.ready = ready;
+  private logStateChange(ready: boolean, postgres: string | null, redis: string | null, kafka: string) {
+    const state = `${ready}|${kafka}`;
+    if (state === this.state) return;
+    this.state = state;
     if (ready) {
-      this.logger.log('Service is ready: PostgreSQL and Redis reachable');
+      this.logger.log(`Service is ready: PostgreSQL and Redis reachable, Kafka consumers ${kafka}`);
     } else {
-      this.logger.warn(`Service is not ready: PostgreSQL ${postgres ?? 'ok'}, Redis ${redis ?? 'ok'}`);
+      this.logger.warn(`Service is not ready: PostgreSQL ${postgres ?? 'ok'}, Redis ${redis ?? 'ok'}, Kafka consumers ${kafka}`);
     }
   }
 }

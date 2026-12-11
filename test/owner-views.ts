@@ -8,6 +8,7 @@ import { ContractReadersService, Owner } from '../src/infrastructure/readers/con
 import { OwnerReaderService, SOURCES } from '../src/modules/tally/sources/owner-reader.service';
 import type { Book, TallyJobKind } from '../src/modules/tally/domain/types';
 import { dropDatabases, makeOwnerDatabase, readerUrl } from './db';
+import { NIL_UUID } from '../src/common/utils/uuidv7.util';
 
 const ROOT = process.env.OWNER_ROOT ?? join(__dirname, '..', '..');
 const OWNERS: Record<Owner, { repository: string; role: string; env: string }> = {
@@ -59,22 +60,26 @@ class WatchedReaders extends ContractReadersService {
     return null;
   });
   const book = (): Book => ({ companyId: C, mode: 'SIMULATED', customers: new Map(), suppliers: new Map(), items: new Map(), ...(base ?? {}) } as unknown as Book);
+  // Ids are uuid columns (D2-22b): the nil uuid names no row, so each statement runs and returns nothing
   for (const src of SOURCES) {
-    await runs(`${src.view}: headerPage`, () => (src.kind.startsWith('LEDGER') || src.kind === 'STOCK_ITEM' ? s.mastersPage(src.kind as any, C, 'x') : s.headerPage(src.kind, C, since, { at: now, id: 'x' })));
-    await runs(`${src.view}: headersByIds`, () => s.headersByIds(src.kind, C, ['x']));
+    await runs(`${src.view}: headerPage`, () => (src.kind.startsWith('LEDGER') || src.kind === 'STOCK_ITEM' ? s.mastersPage(src.kind as any, C, NIL_UUID) : s.headerPage(src.kind, C, since, { at: now, id: NIL_UUID })));
+    await runs(`${src.view}: headersByIds`, () => s.headersByIds(src.kind, C, [NIL_UUID]));
     await runs(`${src.view}: countBetween`, () => (src.kind.startsWith('LEDGER') || src.kind === 'STOCK_ITEM' ? Promise.resolve() : s.countBetween(src.kind, C, since, now)));
   }
-  for (const kind of ['LEDGER_CUSTOMER', 'LEDGER_SUPPLIER', 'STOCK_ITEM'] as const) await runs(`${kind}: by name`, () => s.mastersByNames(kind, C, ['x'], ['y']));
-  const header = { company_id: C, doc_id: 'x', doc_no: 'n', customer_id: 'c', supplier_id: 's', order_id: 'o', inspection_id: 'i', item_id: 'i', at: now };
+  for (const kind of ['LEDGER_CUSTOMER', 'LEDGER_SUPPLIER', 'STOCK_ITEM'] as const) await runs(`${kind}: by name`, () => s.mastersByNames(kind, C, ['x'], [NIL_UUID]));
+  const header = { company_id: C, doc_id: NIL_UUID, doc_no: 'n', customer_id: NIL_UUID, supplier_id: NIL_UUID, order_id: NIL_UUID, inspection_id: NIL_UUID, item_id: NIL_UUID, at: now };
   for (const src of SOURCES) await runs(`${src.kind}: its details`, () => s.loadDocs(book(), src.kind as TallyJobKind, [header]));
-  await runs('parties and items', () => s.ensureParties(book(), { customers: ['c'], suppliers: ['s'], items: ['i'] }));
-  await runs('the SALES key', () => s.salesKeys(C, ['o'], new Map()));
+  await runs('parties and items', () => s.ensureParties(book(), { customers: [NIL_UUID], suppliers: [NIL_UUID], items: [NIL_UUID] }));
+  await runs('the SALES key', () => s.salesKeys(C, [NIL_UUID], new Map()));
+  // 0.2.0 piece 13a: a credit note's e-Invoice state in its key (the statement its details read too)
+  await runs('the CREDIT_NOTE key', () => s.creditNoteKeys([NIL_UUID]));
   await runs('staff names', () => s.staffNames(['u']));
-  await runs('the company’s Tally name', () => s.companyTallyName(C));
-  await runs('a parent’s header', () => s.parentHeader(C, 'SALES', 'x'));
-  await runs('customer balances', () => s.customerBalancesOf(C, new Map([['c', 1]])));
-  await runs('supplier balances', () => s.supplierBalancesOf(C, new Map([['s', 1]])));
-  await runs('item quantities', () => s.itemQuantitiesOf(C, ['i']));
+  await runs('the external app of a pairing (0.2.0 step 3-4)', () => s.externalApp(NIL_UUID));
+  await runs('a parent’s header', () => s.parentHeader(C, 'SALES', NIL_UUID));
+  await runs('customer balances', () => s.customerBalancesOf(C, new Map([[NIL_UUID, 1]])));
+  await runs('customer balances by id (5-5, one ledger at a time)', () => s.customerBalancesByIds(C, [NIL_UUID]));
+  await runs('supplier balances', () => s.supplierBalancesOf(C, new Map([[NIL_UUID, 1]])));
+  await runs('item quantities', () => s.itemQuantitiesOf(C, [NIL_UUID]));
   for (const series of ['CN', 'CR']) {
     await runs(`${series}: the lowest number issued`, () => s.lowestIssued(C, series, '26-27', since));
     await runs(`${series}: the numbers issued`, () => s.issuedBetween(C, series, '26-27', 1, 5));

@@ -1,5 +1,6 @@
 import { readFileSync } from 'fs';
 import { KafkaConfig } from 'kafkajs';
+import './kafka-idle';
 
 const SASL_MECHANISMS = ['plain', 'scram-sha-256', 'scram-sha-512'];
 

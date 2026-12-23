@@ -1,5 +1,5 @@
 // Every release of the Tally connector, newest first (0.2.0 part 5-8c, D2-58 owner addition, 9 Dec 2026): the one place a connector
-// release is written down in the ERP. KNOWN_LATEST_CONNECTOR_VERSION (the newest entry) and DEFAULT_MIN_CONNECTOR_VERSION (the
+// release is written down in the ERP. KNOWN_LATEST_CONNECTOR_VERSION (the newest entry that is out) and DEFAULT_MIN_CONNECTOR_VERSION (the
 // newest required entry) are derived from it in connector-version.ts, and GET /tally/connector/versions shows it on the Connections
 // tab as the list "Versions" (only versions: never a file, a download or a checksum).
 //
@@ -29,13 +29,23 @@ export interface ConnectorRelease {
 
 export const CONNECTOR_VERSIONS: readonly ConnectorRelease[] = [
   {
+    version: '0.3.0',
+    released: '2026-12-23',
+    changes: [
+      'The status command shows the id of each Tally company this PC learned, beside the id of the company open in Tally now.',
+      'A new command, forget-company, makes the connector learn a company’s id again, for a company made again or restored in Tally.',
+    ],
+    required: false,
+    erpVersion: '0.2.0',
+  },
+  {
     version: '0.2.0',
     released: '2026-12-19', // The day of the final 0.2.0 tag: moved on 19 Dec 2026 with this release-day fix (16 Dec was the first tag, 18 Dec the last fixes)
     changes: [
       'The first version of the connector, released with Choice ERP 0.2.0.',
       'Sends the ERP’s vouchers and masters to TallyPrime one at a time, checks each against a fixed list of what is allowed, and keeps a journal on the PC.',
       'Makes the reads the ERP asks for (changes, voucher types, ledger and group names, opening bills) and tells it when Tally’s data changed.',
-      'Reads only what changed or what is asked where Tally allows it: masters changed since the last read, a ledger or group by name, one ledger’s balance, a voucher with no party by its type.',
+      'Reads only what changed or what is asked, where Tally allows it: changed masters, one ledger or group by name, one ledger’s balance. Sends large lists zipped, so a slow internet line carries them.',
       'Runs in Docker Desktop on the Tally PC, and survives a restart or a crash in the middle of a send without sending twice.',
     ],
     required: true,

@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
-import { Prisma, TallyAttempt, TallyDifference, TallyJob, TallyNightlyRun } from '@prisma/client';
+import { Prisma, TallyAttempt, TallyConnection, TallyDifference, TallyJob, TallyNightlyRun } from '@prisma/client';
 import type { FastifyReply } from 'fastify';
 import { ERROR_CODES, MAX_CHIP_REFS, MAX_XML_JOBS, MAX_XML_RANGE_DAYS, XML_BATCH, XML_DRAIN_TIMEOUT_MS } from '../../../common/constants/business.constants';
 import { cursorPage, decodeCursor, encodeCursor } from '../../../common/dto/cursor';
@@ -7,9 +7,9 @@ import { ListSpec, nextBatch } from '../../../common/dto/bounded-list';
 import { dateRange } from '../../../common/dto/list-query';
 import { RequestUser } from '../../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
-import { chipFor, KIND_LABEL, SIMULATED_BANNER, STATE_LABEL, STATES, TallyChipView, XML_HONESTY, xmlHonesty } from '../domain/labels';
+import { BEFORE_START_CHIP, chipFor, KIND_LABEL, SIMULATED_BANNER, STATE_LABEL, STATES, TallyChipView, XML_HONESTY, xmlHonesty } from '../domain/labels';
 import { maskBank, Names } from '../domain/mapping';
-import { ALL_KINDS, CONFIRMED_STATES, ERP_REF_PREFIX, laneOf, parseRef, parseWait, PENDING_STATES, PERSON_STATES, SERIES_DONE_STATES, OPEN_DIFFERENCE_STATES, SILENCE_MS, INACTIVE_TYPE_WHY } from '../domain/rules';
+import { ALL_KINDS, CONFIRMED_STATES, ERP_REF_PREFIX, laneOf, MASTER_KINDS, parseRef, parseWait, refOf, PENDING_STATES, PERSON_STATES, SERIES_DONE_STATES, OPEN_DIFFERENCE_STATES, SILENCE_MS, INACTIVE_TYPE_WHY } from '../domain/rules';
 import type { TallyJobKind, TallyJobState, TallyLane, TallyMode } from '../domain/types';
 import { importEnvelope, plainLines, voucherTotal } from '../domain/xml';
 import { hiddenText, stillHidden } from '../pull/period';
@@ -133,7 +133,8 @@ export class ConsoleReadService {
       if (r.length > 160 || !parseRef(full, companyId) || !/^[A-Za-z0-9._:-]+$/.test(r)) throw new BadRequestException({ error: ERROR_CODES.INVALID_REF, message: `${r.slice(0, 160)} is not a <KIND>:<id> ref of this company.` });
       asked.set(full, r);
     }
-    const mode = this.connections.modeOf(await this.connections.active(companyId));
+    const conn = await this.connections.active(companyId);
+    const mode = this.connections.modeOf(conn);
     const jobs = await this.queue.readLatest(this.prisma, { companyId, mode }, [...asked.keys()]);
     const standings = await this.reconcile.standings(this.prisma, { companyId, mode }, [...asked.keys()]);
     const out: Record<string, TallyChipView> = {};
@@ -141,7 +142,30 @@ export class ConsoleReadService {
       const chip = chipFor(j.state as TallyJobState, !!j.notCheckedSince, standings.get(ref));
       if (chip) out[asked.get(ref) ?? ref] = chip;
     }
+    if (conn) for (const ref of await this.beforeStart(conn, [...asked.keys()].filter((r) => !jobs.has(r)))) out[asked.get(ref) ?? ref] = BEFORE_START_CHIP;
     return out;
+  }
+
+  /**
+   * Of the documents with no job, those that never get one: ready, and last changed before the sync start (the scan's own rule,
+   * scan.service.ts decideRows). Read by id from the owner's view. One that cannot be read shows no chip, as before.
+   */
+  private async beforeStart(conn: TallyConnection, refs: string[]): Promise<string[]> {
+    const ids = new Map<TallyJobKind, string[]>();
+    for (const ref of refs) {
+      const r = parseRef(ref, conn.companyId);
+      if (r && !MASTER_KINDS.includes(r.kind)) ids.set(r.kind, [...(ids.get(r.kind) ?? []), r.docId]);
+    }
+    const found = await Promise.all([...ids].map(async ([kind, of]) => {
+      try {
+        const sources = (await this.owners.headersByIds(kind, conn.companyId, of)).map((row) => this.owners.toSource(kind, row));
+        return sources.filter((s) => s.ready && s.tallyMasterId == null && (s.changedAt ?? s.at) < conn.syncStart).map((s) => refOf(conn.companyId, kind, s.docId));
+      } catch (err) {
+        this.logger.warn(`Chips of ${conn.companyId}: ${kind} could not be read: ${(err as Error).message}`);
+        return [];
+      }
+    }));
+    return found.flat();
   }
 
   /**

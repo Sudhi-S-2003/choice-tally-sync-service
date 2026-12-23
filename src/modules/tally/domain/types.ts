@@ -170,7 +170,7 @@ export interface InvoiceDocumentRow {
 
 export interface EwayBillRow {
   company_id: string; order_id: string; doc_type: string; status: string; ewb_no: string | null; generated_at: Date | null;
-  vehicle_no: string | null; distance_km: number | null; valid_upto: Date | null;
+  vehicle_no: string | null; distance_km: number | null; valid_upto: Date | null; is_sandbox: boolean;
 }
 
 export interface ReceiptRow {

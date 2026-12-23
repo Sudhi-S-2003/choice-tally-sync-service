@@ -1,6 +1,7 @@
 import { Transform } from 'class-transformer';
-import { IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength, ValidateIf } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, MinLength, ValidateIf } from 'class-validator';
 import { BusinessDate, CsvIn, NO_CONTROL_CHARS, SAFE_ID, SearchText } from '../../../../common/dto/list-query';
+import { VERSION_FILTERS } from '../../connector/connector-version';
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 
@@ -46,6 +47,8 @@ const DIFFERENCE_STATES = ['OPEN', 'BRINGING_IN', 'RESENT', 'ACCEPTED', 'BROUGHT
 const DIFFERENCE_KINDS = ['EDITED', 'DIRECT', 'DELETED', 'SAME_REFERENCE', 'IDENTITY_MISMATCH'] as const;
 const FOUND_BY = ['READ', 'NIGHTLY', 'READ_BACK', 'LOOKUP', 'RECHECK', 'RESTORE'] as const;
 const NAME_FIX_KINDS = ['CUSTOMER', 'SUPPLIER', 'ITEM', 'WM_ITEM', 'BANK', 'HEAD', 'LEDGER_SETTING', 'LEDGER_NAME', 'ITEM_NAME'] as const;
+
+const PARTY_KINDS = ['CUSTOMER', 'SUPPLIER'] as const;
 
 /** Keyset lists (AGENT.md §3.3): `cursor` from the previous page's nextCursor, `limit` 1 to 100 (default 25). No page numbers. */
 export class CursorListDto {
@@ -102,6 +105,32 @@ export class NameFixesListQueryDto extends CursorListDto {
 
   @SearchText()
   search?: string;
+}
+
+/** GET /tally/connector/versions (0.3.0). */
+export class ConnectorVersionsQueryDto extends CursorListDto {
+  @SearchText()
+  search?: string;
+
+  @IsOptional()
+  @IsIn(VERSION_FILTERS)
+  show?: (typeof VERSION_FILTERS)[number];
+}
+
+/** GET /tally/missing-ledgers (0.3.0 part E): one kind of party at a time, customers when not said. */
+export class MissingLedgersQueryDto extends CursorListDto {
+  @IsOptional()
+  @IsIn(PARTY_KINDS)
+  kind?: (typeof PARTY_KINDS)[number];
+}
+
+/** The party of a missing ledger, in the path. */
+export class MissingLedgerParamsDto {
+  @IsIn(PARTY_KINDS)
+  kind!: (typeof PARTY_KINDS)[number];
+
+  @IsUUID()
+  id!: string;
 }
 
 export class NameFixDto {
@@ -268,6 +297,9 @@ export class SeriesExpectedDto {
   note?: string;
 }
 
+/** Tally's own id of a company (its GUID). A company's name typed in its place would never match, and nothing would be sent. */
+const TALLY_COMPANY_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 export class CreateConnectionDto {
   @IsOptional()
   @ValidateIf((_o, v) => v !== null)
@@ -282,9 +314,9 @@ export class CreateConnectionDto {
   tallyCompanyName?: string;
 
   @IsOptional()
-  @ValidateIf((_o, v) => v !== null)
-  @IsString()
-  @MaxLength(100)
+  @ValidateIf((_o, v) => v !== null && v !== '')
+  @trimmed()
+  @Matches(TALLY_COMPANY_ID, { message: 'Tally’s id of the company looks like fdf6aa3e-1111-2222-3333-0d4092966cd1. It is not the company’s name. Leave it empty: the connector learns it.' })
   tallyCompanyGuid?: string | null;
 
   @IsOptional()

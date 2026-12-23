@@ -389,9 +389,11 @@ const levelLabel = (book: Book, level: string | null | undefined) => {
 const udf = (m: MappingData, label: string) =>
   `<UDF:${m.priceUdf.tag}.LIST DESC="" ISLIST="YES" TYPE="String" INDEX="${m.priceUdf.index}"><UDF:${m.priceUdf.tag} DESC="">${esc(label)}</UDF:${m.priceUdf.tag}></UDF:${m.priceUdf.tag}.LIST>`;
 
-/** IRN tags, unless it is a sandbox IRN in REAL mode: a test IRN never enters the statutory books (README decision 15). */
+/** A test IRN or e-Way Bill number never enters the statutory books of a REAL company (README decision 15). */
+const isSample = (book: Book, doc: { is_sandbox: boolean }) => book.mode === 'REAL' && doc.is_sandbox;
+
 function irnTags(book: Book, doc: { irn: string | null; ack_no: string | null; ack_date: Date | null; signed_qr: string | null; is_sandbox: boolean } | null) {
-  if (!doc?.irn || (book.mode === 'REAL' && doc.is_sandbox)) return '';
+  if (!doc?.irn || isSample(book, doc)) return '';
   return tag('IRN', doc.irn) + tag('IRNACKNO', doc.ack_no) + tag('IRNACKDATE', doc.ack_date ? tallyDate(dateOf(doc.ack_date)) : null) + tag('IRNQRCODE', doc.signed_qr);
 }
 
@@ -464,7 +466,7 @@ export function salesVoucher(book: Book, d: SalesDoc, action: TallyAction = 'CRE
     (creditDays ? tag('BASICDUEDATEOFPYMT', `${creditDays} Days`) : '') +
     (irnTags(book, d.document) || (clears(action, carried?.irn) ? IRN_CLEARED : '')) +
     tag('VCHENTRYMODE', 'Item Invoice') + '<ISINVOICE>Yes</ISINVOICE>' + narration(ref) + udf(m, label);
-  const w = d.eway && EWAY_LIVE.includes(d.eway.status) && d.eway.ewb_no ? d.eway : null;
+  const w = d.eway?.ewb_no && EWAY_LIVE.includes(d.eway.status) && !isSample(book, d.eway) ? d.eway : null;
   const ewb = w
     ? `<EWAYBILLDETAILS.LIST>${tag('BILLDATE', tallyDate(w.generated_at ? dateOf(w.generated_at) : date))}${tag('BILLNUMBER', w.ewb_no)}${tag('SUBTYPE', 'Supply')}` +
       `<TRANSPORTDETAILS.LIST>${tag('TRANSPORTMODE', '1 - Road')}${tag('VEHICLENUMBER', w.vehicle_no)}${tag('VEHICLETYPE', 'R - Regular')}${tag('DISTANCE', w.distance_km)}</TRANSPORTDETAILS.LIST></EWAYBILLDETAILS.LIST>`

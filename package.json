@@ -1,6 +1,6 @@
 {
   "name": "@choice-erp/tally-sync-service",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "scripts": {
     "build": "nest build",
@@ -20,7 +20,8 @@
     "test": "npm run test:exercise",
     "test:uuid-casts": "ts-node test/uuid-casts.ts",
     "test:parked-events": "ts-node test/parked-events.ts",
-    "test:exercise": "npm run test:parked-events && npm run test:uuid-casts && npm run test:uuidv7 && npm run test:dates && npm run test:bounded-reads && ts-node test/exercise.ts && npm run test:metrics",
+    "test:kafka-idle": "ts-node test/kafka-idle.ts",
+    "test:exercise": "npm run test:kafka-idle && npm run test:parked-events && npm run test:uuid-casts && npm run test:uuidv7 && npm run test:dates && npm run test:bounded-reads && ts-node test/exercise.ts && npm run test:metrics",
     "test:metrics": "ts-node test/metrics-exercise.ts",
     "test:sync-db": "ts-node test/sync-db.ts",
     "test:owner-views": "ts-node test/owner-views.ts",

@@ -10,6 +10,7 @@ import { ConsoleActionsService } from './console/console-actions.service';
 import { ConsoleReadService } from './console/console-read.service';
 import { TallyConsoleController } from './console/console.controller';
 import { DifferencesService } from './console/differences.service';
+import { MissingLedgersService } from './console/missing-ledgers.service';
 import { NameFixesService } from './console/name-fixes.service';
 import { NumberGapsService } from './console/number-gaps.service';
 import { OpeningBillsService } from './console/opening-bills.service';
@@ -53,6 +54,7 @@ import { ExternalAuthGuard } from '../../common/guards/external-auth.guard';
     ConsoleActionsService,
     DifferencesService,
     NameFixesService,
+    MissingLedgersService,
     NumberGapsService,
     OpeningBillsService,
     LedgerBalancesService,

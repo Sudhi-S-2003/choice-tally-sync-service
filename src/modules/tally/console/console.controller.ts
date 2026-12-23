@@ -16,9 +16,11 @@ import { ConsoleActionsService } from './console-actions.service';
 import { ConsoleReadService } from './console-read.service';
 import { DifferencesService } from './differences.service';
 import {
-  ChipsQueryDto, ConnectionModeDto, CreateConnectionDto, CursorListDto, DatedListDto, DifferencesListQueryDto, FixDto, JobsListQueryDto, MappingEditDto, NameFixDto, NameFixesListQueryDto, NoteDto, PauseDto, SeenDto, SettleDto, SearchQueryDto,
+  ChipsQueryDto, ConnectionModeDto, CreateConnectionDto, CursorListDto, DatedListDto, DifferencesListQueryDto, FixDto, JobsListQueryDto, MappingEditDto, MissingLedgerParamsDto, MissingLedgersQueryDto, NameFixDto, NameFixesListQueryDto, NoteDto, PauseDto, SeenDto, SettleDto, SearchQueryDto,
   SeriesExpectedDto, SetupCheckDto, SetupQueryDto, SyncStartDto, LedgerBalanceDto, LedgerBalancesQueryDto, SyncStartPreviewQueryDto, TenderBankDto, XmlQueryDto,
+  ConnectorVersionsQueryDto,
 } from './dto/console.dto';
+import { MissingLedgersService } from './missing-ledgers.service';
 import { NameFixesService } from './name-fixes.service';
 import { NightlyService } from './nightly.service';
 import { NumberGapsService } from './number-gaps.service';
@@ -43,6 +45,7 @@ export class TallyConsoleController {
     private readonly setup: SetupService,
     private readonly bringIns: BringInService,
     private readonly nameFixes: NameFixesService,
+    private readonly missingLedgers: MissingLedgersService,
     private readonly numberGapsList: NumberGapsService,
     private readonly openingBillsRead: OpeningBillsService,
     private readonly ledgerBalances: LedgerBalancesService,
@@ -198,6 +201,29 @@ export class TallyConsoleController {
   @ApiOperation({ summary: 'Names given for Tally, a person’s and the automatic ones; keyset pages (cursor)' })
   listNameFixes(@CompanyId() companyId: string, @Query() q: NameFixesListQueryDto) {
     return this.nameFixes.list(companyId, q);
+  }
+
+  @Get('missing-ledgers')
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Customers or suppliers Tally has no ledger for, before their first bill stops; keyset pages (cursor)' })
+  listMissingLedgers(@CompanyId() companyId: string, @Query() q: MissingLedgersQueryDto) {
+    return this.missingLedgers.list(companyId, q);
+  }
+
+  @Post('missing-ledgers/:kind/:id/name')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Use a ledger Tally holds for this customer or supplier' })
+  nameMissingLedger(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param() p: MissingLedgerParamsDto, @Body() body: NameFixDto) {
+    return this.missingLedgers.useName(companyId, user, p.kind, p.id, body.tallyName);
+  }
+
+  @Post('missing-ledgers/:kind/:id/make')
+  @HttpCode(200)
+  @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
+  @ApiOperation({ summary: 'Send this customer’s or supplier’s ledger to Tally' })
+  makeMissingLedger(@CompanyId() companyId: string, @CurrentUser() user: RequestUser, @Param() p: MissingLedgerParamsDto) {
+    return this.missingLedgers.make(companyId, user, p.kind, p.id);
   }
 
   @Put('name-fixes/:id')
@@ -384,12 +410,12 @@ export class TallyConsoleController {
     return this.setup.view(companyId, q.clientId);
   }
 
-  /** The connector screens' permission (the Connections tab: the setup and the pairings), tally:manage. One small list from code: no paging. */
+  /** The connector screens' permission (the Connections tab: the setup and the pairings), tally:manage. */
   @Get('connector/versions')
   @RequirePermissions(PERMISSIONS.TALLY_MANAGE)
-  @ApiOperation({ summary: 'Your connector’s version, the latest, the required minimum and every connector release, newest first (0.2.0 part 5-8c)' })
-  connectorVersions(@CompanyId() companyId: string) {
-    return this.setup.versions(companyId);
+  @ApiOperation({ summary: 'Your connector’s version, the latest, the required minimum and the connector’s releases, newest first: ?search, ?show=NEWER|REQUIRED, ?cursor, ?limit (0.2.0 part 5-8c, 0.3.0)' })
+  connectorVersions(@CompanyId() companyId: string, @Query() query: ConnectorVersionsQueryDto) {
+    return this.setup.versions(companyId, query);
   }
 
   @Post('setup/check')

@@ -376,7 +376,7 @@ const at = new Date(Date.now() - HOUR);
 // Queue
 // ---------------------------------------------------------------------------
 
-it('a document after the sync start gets its job; history before it gets none and no chip', async () => {
+it('a document after the sync start gets its job; history before it gets none, and its chip says it is not sent', async () => {
   const w = await world();
   const oldSale = addSale(w, { at: new Date(w.now.getTime() - 3 * DAY), receipt: false });
   const sale = addSale(w, { receipt: false });
@@ -386,8 +386,13 @@ it('a document after the sync start gets its job; history before it gets none an
   expect(j && j.state === 'QUEUED' && j.action === 'CREATE' && j.lane === 'VOUCHER', 'new sale queued as a CREATE voucher');
   expect(j?.payloadXml.includes(`REMOTEID="${refOf('CTL', 'SALES', sale.id)}"`) && j.docNo === sale.docNo, 'payload names the ERP reference and the invoice number');
   const chips = await w.read.chips('CTL', `${refOf('CTL', 'SALES', oldSale.id)},${refOf('CTL', 'SALES', sale.id)}`);
-  expect(!chips[refOf('CTL', 'SALES', oldSale.id)] && chips[refOf('CTL', 'SALES', sale.id)]?.label === 'Queued', 'chip only for the queued sale');
-  for (const c of Object.values(chips)) expect(Object.keys(c).sort().join() === 'label,tone', 'a chip carries a word, never a value');
+  const old = chips[refOf('CTL', 'SALES', oldSale.id)];
+  expect(old?.label === 'Not sent to Tally: before the sync start' && old.notSent === true && chips[refOf('CTL', 'SALES', sale.id)]?.label === 'Queued', `the old sale is said not sent, the new one queued (${JSON.stringify(chips)})`);
+  for (const c of Object.values(chips)) expect(Object.keys(c).every((k) => ['label', 'tone', 'notSent'].includes(k)), 'a chip carries a word, never a value');
+  // Not made ready yet, or an id nobody has: nothing is known to say
+  const open = addSale(w, { no: 9, at: new Date(w.now.getTime() - 3 * DAY), receipt: false });
+  (w.readers.views.get('v_tally_sales') ?? []).find((r: any) => r.doc_id === open.id)!.ready = false;
+  expect(!Object.keys(await w.read.chips('CTL', `${refOf('CTL', 'SALES', open.id)},${refOf('CTL', 'SALES', tid('nobody'))},${refOf('CTL', 'LEDGER_CUSTOMER', tid('cust-1'))}`)).length, 'no chip for a sale not invoiced, an unknown one, or a ledger');
 });
 
 it('a counter receipt minted before its invoice waits, held, and is built when the invoice exists', async () => {
@@ -629,6 +634,24 @@ it('an older queued alteration is superseded by a newer one; a CREATE never is; 
   const refs = await jobsOf(w, refOf('CTL', 'SALES', sale.id));
   expect(refs.map((j) => j.action).join() === 'CREATE,ALTER' && refs[0].state !== 'SUPERSEDED' && refs[1].dependsOn.includes(refs[0].id), 'ALTER waits behind its CREATE');
   expect(refs[1].payloadXml.includes('<EWAYBILLDETAILS.LIST>') && refs[1].payloadXml.includes('ACTION="Alter"'), 'the alteration carries the e-Way Bill');
+});
+
+it('a group the ERP learns from a customer file queues nothing; a move or a terms change after it does', async () => {
+  const w = await world();
+  const c = w.readers.views.get('v_tally_customers')![0];
+  Object.assign(c, { tally_group: null, key: '|15|' });
+  const ref = refOf('CTL', 'LEDGER_CUSTOMER', tid('cust-1'));
+  await w.prisma.tallyMasterBaseline.deleteMany({ where: { companyId: 'CTL', ref } });
+  await scanNow(w);
+  Object.assign(c, { tally_group: 'LEKHA', key: 'LEKHA|15|' });
+  await scanNow(w);
+  expect((await jobsOf(w, ref)).length === 0, 'Tally holds it there already: no job');
+  Object.assign(c, { key: 'LEKHA|30|' });
+  await scanNow(w);
+  expect((await jobOf(w, ref))?.action === 'ALTER', 'new credit days still go');
+  Object.assign(c, { tally_group_pending: 'BIJU', key: 'BIJU|30|' });
+  await scanNow(w);
+  expect((await jobOf(w, ref)).payloadXml.includes('<PARENT>BIJU</PARENT>'), 'and so does a move');
 });
 
 it('S2: a terms change moves the ledger key and queues its ALTER, which stays queued; terms changed back before it is sent are dropped', async () => {
@@ -1054,6 +1077,14 @@ it('piece 12a F-b: an alteration clears the IRN and the e-way bill Tally may sti
   // A sandbox IRN never enters a REAL company's books: Tally's is cleared as if there were none
   const sandbox = V.salesVoucher({ ...b, mode: 'REAL' }, { ...salesDoc(b), document: { irn: 'IRN-S', ack_no: '1', ack_date: at, signed_qr: null, is_sandbox: true, series_key: 'CR', fy: '26-27', series_no: 5 } }, 'ALTER', { irn: true, eway: false }).xml;
   expect(sandbox.includes(CLEARED_IRN) && !sandbox.includes('IRN-S'), 'a sandbox IRN in REAL mode: cleared');
+  // Nor does a sandbox e-Way Bill number: left out of a new voucher, cleared where Tally may hold one; a real number goes as it is
+  const eway = (is_sandbox: boolean) => ({ status: 'EXPIRED', ewb_no: 'EWB-S', vehicle_no: 'KL 01 A 1', distance_km: 10, generated_at: at, is_sandbox });
+  const real = (action: 'CREATE' | 'ALTER', sample: boolean, carried?: boolean) =>
+    V.salesVoucher({ ...b, mode: 'REAL' }, { ...salesDoc(b), eway: eway(sample) as any }, action, { irn: false, eway: carried ?? null }).xml;
+  expect(!real('CREATE', true).includes('<EWAYBILLDETAILS.LIST>'), 'a sandbox e-Way Bill in REAL mode: not sent');
+  expect(real('ALTER', true, true).includes(CLEARED_EWAY) && !real('ALTER', true, true).includes('EWB-S'), 'and cleared where Tally carries it');
+  expect(!real('ALTER', true, false).includes('<EWAYBILLDETAILS.LIST>'), 'nothing sent where Tally is known to carry none');
+  expect(real('ALTER', false).includes('<BILLNUMBER>EWB-S</BILLNUMBER>'), 'a real one is sent');
   // A credit note carries the IRN only; a note without reference has none at all
   const cn = V.creditNoteVoucher(b, creditNote(b, { qty: 1 }), 'ALTER', { irn: null, eway: null }).xml;
   expect(cn.includes(CLEARED_IRN) && !cn.includes('<EWAYBILLDETAILS.LIST>'), 'a credit note: the IRN cleared, no e-way bill');
@@ -2036,20 +2067,20 @@ it('D2-53: the connector’s own version, first 0.2.0: the retired 1.0.x and 1.1
   expect(!!(await w.connector.lease(CONNECTOR, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '0.2.0', INSTANCE)), 'connector 0.2.0 is leased the job');
   const again = await w.connector.lease(CONNECTOR, 'CTL', { companies: ['CTL'], waitSeconds: 0 }, '0.2.1', INSTANCE).then(() => 'ok', (e: any) => e?.response?.error ?? e?.message);
   expect(again === 'ok', `connector 0.2.1 is accepted (${again})`);
-  expect(answer?.latestConnectorVersion === '0.2.0', `the hello tells the latest connector this release knows of (${answer?.latestConnectorVersion})`);
+  const { KNOWN_LATEST_CONNECTOR_VERSION } = await import('../src/modules/tally/connector/connector-version');
+  expect(answer?.latestConnectorVersion === KNOWN_LATEST_CONNECTOR_VERSION, `the hello tells the latest connector this release knows of (${answer?.latestConnectorVersion})`);
 });
 
 it('step 3-4: "update required / available" from MIN_CONNECTOR_VERSION and the latest this release carries (no call out)', async () => {
   const { connectorUpdateOf, latestConnectorVersion, KNOWN_LATEST_CONNECTOR_VERSION } = await import('../src/modules/tally/connector/connector-version');
-  expect(KNOWN_LATEST_CONNECTOR_VERSION === '0.2.0', 'this release knows of connector 0.2.0');
-  expect(latestConnectorVersion('0.2.0') === '0.2.0' && latestConnectorVersion('0.3.0') === '0.3.0' && latestConnectorVersion('0.2.0', '0.4.1') === '0.4.1', 'the latest is the greater of the known one and the minimum');
+  expect(latestConnectorVersion('0.2.0') === KNOWN_LATEST_CONNECTOR_VERSION && latestConnectorVersion('0.9.0') === '0.9.0' && latestConnectorVersion('0.2.0', '0.4.1') === '0.4.1', 'the latest is the greater of the known one and the minimum');
   expect(connectorUpdateOf(null, '0.2.0') === null && connectorUpdateOf('', '0.2.0') === null, 'nothing heard: nothing to say (the setup says it)');
   for (const v of ['0.1.9', '1.1.0', 'x', '0.2.0-rc.1']) expect(connectorUpdateOf(v, '0.2.0')?.state === 'REQUIRED', `${v}: update required`);
-  expect(connectorUpdateOf('0.2.0', '0.2.0')?.state === 'CURRENT' && connectorUpdateOf('0.2.1', '0.2.0')?.state === 'CURRENT' && connectorUpdateOf('2.0.0', '0.2.0')?.state === 'CURRENT', 'at or above the latest: current');
+  expect(connectorUpdateOf('0.2.0', '0.2.0', '0.2.0')?.state === 'CURRENT' && connectorUpdateOf('0.2.1', '0.2.0', '0.2.0')?.state === 'CURRENT' && connectorUpdateOf('2.0.0', '0.2.0')?.state === 'CURRENT', 'at or above the latest: current');
   const avail = connectorUpdateOf('0.2.0', '0.2.0', '0.2.3');
   expect(avail?.state === 'AVAILABLE' && avail.latest === '0.2.3' && /keeps working/.test(avail.text), 'below the latest, at or above the minimum: available, and it keeps working');
-  const req = connectorUpdateOf('0.2.0', '0.3.0');
-  expect(req?.state === 'REQUIRED' && req.latest === '0.3.0' && req.minimum === '0.3.0' && /no jobs/.test(req.text), 'a raised minimum: required, and the latest shown is never below it');
+  const req = connectorUpdateOf('0.2.0', '0.9.0');
+  expect(req?.state === 'REQUIRED' && req.latest === '0.9.0' && req.minimum === '0.9.0' && /no jobs/.test(req.text), 'a raised minimum: required, and the latest shown is never below it');
 });
 
 it('part 5-8c: CONNECTOR_VERSIONS: unique, sorted newest first, well formed; the latest and the default minimum derived from it', async () => {
@@ -2071,8 +2102,8 @@ it('part 5-8c: CONNECTOR_VERSIONS: unique, sorted newest first, well formed; the
   // Only the newest may wait for its release day: an older entry was released before the newer one was written
   expect(CONNECTOR_VERSIONS.slice(1).every((r) => r.released !== null), 'only the newest entry may be not released yet');
   expect(CONNECTOR_VERSIONS.every((r, i) => i === 0 || r.released === null || CONNECTOR_VERSIONS[i - 1].released === null || r.released <= CONNECTOR_VERSIONS[i - 1].released!), 'release days do not go backwards');
-  const highest = [...versions].sort((a, b) => compareVersions(parseVersion(b)!, parseVersion(a)!))[0];
-  expect(KNOWN_LATEST_CONNECTOR_VERSION === highest && KNOWN_LATEST_CONNECTOR_VERSION === CONNECTOR_VERSIONS[0].version, `the latest this release knows of is the highest entry (${KNOWN_LATEST_CONNECTOR_VERSION})`);
+  const highest = CONNECTOR_VERSIONS.filter((r) => r.released).map((r) => r.version).sort((a, b) => compareVersions(parseVersion(b)!, parseVersion(a)!))[0];
+  expect(KNOWN_LATEST_CONNECTOR_VERSION === highest, `the latest this release knows of is the highest that is out (${KNOWN_LATEST_CONNECTOR_VERSION})`);
   expect(DEFAULT_MIN_CONNECTOR_VERSION === CONNECTOR_VERSIONS.find((r) => r.required)?.version, `the default minimum is the newest required release (${DEFAULT_MIN_CONNECTOR_VERSION})`);
   expect(CONNECTOR_VERSIONS[CONNECTOR_VERSIONS.length - 1].required, 'the first release is required (nothing older works)');
   // .env.example names the same minimum as the code's default
@@ -2084,24 +2115,56 @@ it('part 5-8c: the version view: yours, latest, required, what changed since you
   const { connectorVersionsView } = await import('../src/modules/tally/connector/connector-version');
   const releases = [
     { version: '0.2.0', released: '2026-12-20', changes: ['a', 'b'], required: true, erpVersion: '0.2.0' },
-    { version: '0.3.1', released: null, changes: ['e', 'f'], required: false, erpVersion: '0.3.0' },
+    { version: '0.3.1', released: '2027-03-01', changes: ['e', 'f'], required: false, erpVersion: '0.3.0' },
     { version: '0.3.0', released: '2027-02-01', changes: ['c', 'd'], required: true, erpVersion: '0.3.0' },
   ];
-  const mine = connectorVersionsView('0.3.0', '0.3.0', releases);
+  const mine = connectorVersionsView('0.3.0', '0.3.0', {}, releases);
   expect(mine.versions.map((r) => r.version).join() === '0.3.1,0.3.0,0.2.0', 'newest first, whatever order it was given in');
   expect(mine.yours === '0.3.0' && mine.latest === '0.3.1' && mine.minimum === '0.3.0' && mine.update?.state === 'AVAILABLE', `yours, latest, required (${JSON.stringify({ ...mine, versions: undefined })})`);
   expect(mine.newer === 1 && mine.versions.filter((r) => r.newerThanYours).map((r) => r.version).join() === '0.3.1', 'what changed since yours: only the newer release');
-  const old = connectorVersionsView('0.2.0', '0.3.0', releases);
+  const old = connectorVersionsView('0.2.0', '0.3.0', {}, releases);
   expect(old.update?.state === 'REQUIRED' && old.newer === 2, 'below the minimum: required, two releases newer');
-  const current = connectorVersionsView('0.3.1', '0.3.0', releases);
+  const current = connectorVersionsView('0.3.1', '0.3.0', {}, releases);
   expect(current.update?.state === 'CURRENT' && current.newer === 0, 'at the latest: current, nothing newer');
-  const none = connectorVersionsView(null, '0.2.0', releases);
+  const none = connectorVersionsView(null, '0.2.0', {}, releases);
   expect(none.yours === null && none.update === null && none.newer === 0 && none.versions.length === 3, 'nothing heard: the history, nothing marked newer');
-  for (const v of ['1.1.0', 'x']) expect(connectorVersionsView(v, '0.2.0', releases).newer === 3, `${v}: every release is newer`);
-  const raised = connectorVersionsView('0.3.1', '0.4.0', releases);
+  for (const v of ['1.1.0', 'x']) expect(connectorVersionsView(v, '0.2.0', {}, releases).newer === 3, `${v}: every release is newer`);
+  const raised = connectorVersionsView('0.3.1', '0.4.0', {}, releases);
   expect(raised.latest === '0.4.0' && raised.update?.state === 'REQUIRED', 'a minimum above the list: the latest shown is never below it');
-  const real = connectorVersionsView('0.2.0', '0.2.0');
-  expect(real.versions.length >= 1 && real.versions[0].version === real.latest && real.update?.state === 'CURRENT', 'the real list: 0.2.0 is current');
+  // One not out yet is listed, and never offered: not the latest, not newer than yours
+  const soon = connectorVersionsView('0.3.1', '0.2.0', {}, [...releases, { version: '0.4.0', released: null, changes: ['g', 'h'], required: false, erpVersion: '0.4.0' }]);
+  expect(soon.versions[0].version === '0.4.0' && soon.latest === '0.3.1' && soon.newer === 0 && soon.update?.state === 'CURRENT', 'a release not out yet is no update');
+});
+
+it('0.3.0: the versions are searched, filtered and given a page at a time; what is said of yours does not change with it', async () => {
+  const { connectorVersionsView } = await import('../src/modules/tally/connector/connector-version');
+  const { ConnectorVersionsQueryDto } = await import('../src/modules/tally/console/dto/console.dto');
+  const { plainToInstance } = await import('class-transformer');
+  const { validate } = await import('class-validator');
+  // 0.1.0 to 0.12.0, so that 0.10.0 must sort above 0.9.0
+  const releases = Array.from({ length: 12 }, (_, i) => ({ version: `0.${i + 1}.0`, released: '2027-01-01', changes: [`Change ${i + 1}`, i === 3 ? 'Reads the Ledger list faster' : 'Small fixes'], required: i % 5 === 0, erpVersion: '0.3.0' }));
+  const ask = (q: object) => connectorVersionsView('0.9.0', '0.1.0', q, releases);
+  const names = (v: { versions: { version: string }[] }) => v.versions.map((r) => r.version).join();
+  const one = ask({ limit: 5 });
+  const two = ask({ limit: 5, cursor: one.nextCursor! });
+  const three = ask({ limit: 5, cursor: two.nextCursor! });
+  expect(names(one) === '0.12.0,0.11.0,0.10.0,0.9.0,0.8.0' && names(two) === '0.7.0,0.6.0,0.5.0,0.4.0,0.3.0' && names(three) === '0.2.0,0.1.0' && three.nextCursor === null, `three pages, none twice (${names(one)} | ${names(two)} | ${names(three)})`);
+  expect(one.pagination.totalItems === 12 && ask({}).versions.length === 10, 'how many there are; ten a page when not said');
+  expect(names(ask({ search: ' ledger LIST' })) === '0.4.0' && names(ask({ search: '0.1' })) === '0.12.0,0.11.0,0.10.0,0.1.0' && ask({ search: 'nothing so' }).versions.length === 0, 'searched by what changed or by the version');
+  expect(names(ask({ show: 'NEWER' })) === '0.12.0,0.11.0,0.10.0' && names(ask({ show: 'REQUIRED' })) === '0.11.0,0.6.0,0.1.0', 'only the newer, only the required');
+  expect([one, two, ask({ search: 'nothing so' })].every((v) => v.newer === 3 && v.latest === '0.12.0' && v.update?.state === 'AVAILABLE'), 'the top of the panel stays the same');
+  await throws(async () => ask({ cursor: 'bm8' }), 'INVALID_CURSOR', 'a cursor this list never gave');
+  const fails = async (body: object) => (await validate(plainToInstance(ConnectorVersionsQueryDto, body), { whitelist: true, forbidNonWhitelisted: true })).map((e) => e.property).join();
+  expect((await fails({ search: '0.3', show: 'NEWER', limit: '25' })) === '' && (await fails({ show: 'ALL' })) === 'show' && (await fails({ limit: '101' })) === 'limit', 'the query is checked');
+});
+
+it('0.3.0 T1: the pairing takes an id of Tally’s own shape, or none; a company’s name in its place is refused', async () => {
+  const { CreateConnectionDto } = await import('../src/modules/tally/console/dto/console.dto');
+  const { plainToInstance } = await import('class-transformer');
+  const { validate } = await import('class-validator');
+  const refusedId = async (tallyCompanyGuid: unknown) => (await validate(plainToInstance(CreateConnectionDto, { tallyCompanyGuid }))).some((e) => e.property === 'tallyCompanyGuid');
+  for (const ok of [undefined, null, '', 'fdf6aa3e-1111-2222-3333-0d4092966cd1', ' FDF6AA3E-1111-2222-3333-0D4092966CD1 ']) expect(!(await refusedId(ok)), `taken: ${String(ok)}`);
+  for (const wrong of ['CHOICE TRADE LINKS', 'fdf6aa3e', 'fdf6aa3e-1111-2222-3333-0d4092966cd1-00000001']) expect(await refusedId(wrong), `refused: ${wrong}`);
 });
 
 it('part 5-8c: GET /tally/connector/versions is tally:manage, as the connector screens; a person without it is refused', async () => {
@@ -2129,14 +2192,16 @@ it('part 5-8c: GET /tally/connector/versions is tally:manage, as the connector s
   // The world pairs CTL and its connector says hello with 0.2.0; FS is not paired
   const w = await world();
   const setup = new (await import('../src/modules/tally/connections/setup.service')).SetupService(w.prisma as any, new ConnectionsService(w.prisma as any), null as any, null as any, null as any, null as any, config);
-  const view = await new TallyConsoleController(null as any, null as any, null as any, null as any, null as any, setup, null as any, null as any, null as any, null as any, null as any).connectorVersions('CTL');
-  expect(view.paired && view.yours === '0.2.0' && view.latest === '0.2.0' && view.minimum === '0.2.0' && view.versions[0]?.version === '0.2.0' && !!view.heardAt, `the paired connector's version and the list (${JSON.stringify({ ...view, versions: view.versions.length })})`);
+  const controller = new (TallyConsoleController as any)(null, null, null, null, null, setup) as InstanceType<typeof TallyConsoleController>;
+  const view = await controller.connectorVersions('CTL', {});
+  const { KNOWN_LATEST_CONNECTOR_VERSION } = await import('../src/modules/tally/connector/connector-version');
+  expect(view.paired && view.yours === '0.2.0' && view.latest === KNOWN_LATEST_CONNECTOR_VERSION && view.minimum === '0.2.0' && view.versions.some((r) => r.version === '0.2.0') && !!view.heardAt, `the paired connector's version and the list (${JSON.stringify({ ...view, versions: view.versions.length })})`);
   const fs = await setup.versions('FS');
   expect(!fs.paired && fs.yours === null && fs.update === null && fs.versions.length === view.versions.length, 'a company with no pairing: no version heard, the same history');
   // Only versions: the answer never names a file, a download, a checksum or a folder (the owner sends the connector's files by a
   // safe route of his own, 9 Dec 2026). The exact keys, and no value that looks like one
   const keysOf = (o: object) => Object.keys(o).sort().join();
-  expect(keysOf(view) === 'companyId,heardAt,latest,minimum,newer,paired,update,versions,yours', `the answer's keys (${keysOf(view)})`);
+  expect(keysOf(view) === 'companyId,heardAt,latest,minimum,newer,nextCursor,pagination,paired,update,versions,yours', `the answer's keys (${keysOf(view)})`);
   expect(view.versions.every((r) => keysOf(r) === 'changes,erpVersion,newerThanYours,released,required,version'), `each version's keys (${view.versions.map(keysOf).join(' | ')})`);
   const fileLike = /https?:|\.tar\b|\.gz\b|\.zip\b|sha-?256|github|ghcr\.io|[a-z]:\\\\|\bdownload/i;
   expect(![view, fs].some((v) => fileLike.test(JSON.stringify(v))), 'no URL, file name, checksum, folder or download in the answer');

@@ -2,7 +2,9 @@
 // and each ERP release sets the lowest connector version it accepts in MIN_CONNECTOR_VERSION (default 0.2.0; the old name
 // MIN_CONNECTOR_PROTOCOL is not read: 0.2.0 is a clean install). Because 0.2.0 sorts below the retired 1.0.x and 1.1.x, those two lines
 // are refused by name before the comparison; the connector's own numbering never reuses them (its next major after 0.x is 2.0.0).
+import { BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { decodeCursor, encodeCursor } from '../../../common/dto/cursor';
 import { CONNECTOR_VERSIONS, ConnectorRelease } from './connector-versions';
 
 /** The retired connector versions (before D2-53), refused by major and minor whatever the minimum. */
@@ -52,11 +54,12 @@ export function connectorTooOld(version: string | null | undefined, minimum: str
 }
 
 /**
- * The newest connector release this ERP release knows of (0.2.0 step 3-4, D2-51): the top entry of CONNECTOR_VERSIONS (part 5-8c),
- * so a connector release is written in one place. The cloud never asks GitHub (no network call out, nothing to trust but its own
- * build); the latest shown is the greater of this and MIN_CONNECTOR_VERSION, so a raised minimum is never shown as newer than the latest.
+ * The newest connector release this ERP release knows of (0.2.0 step 3-4, D2-51): the newest entry of CONNECTOR_VERSIONS that has its
+ * release day (part 5-8c), so a connector release is written in one place and one not out yet is never offered as an update (0.3.0).
+ * The cloud never asks GitHub (no network call out, nothing to trust but its own build); the latest shown is the greater of this and
+ * MIN_CONNECTOR_VERSION, so a raised minimum is never shown as newer than the latest.
  */
-export const KNOWN_LATEST_CONNECTOR_VERSION: string = CONNECTOR_VERSIONS[0].version;
+export const KNOWN_LATEST_CONNECTOR_VERSION: string = CONNECTOR_VERSIONS.find((r) => r.released)!.version;
 
 export type ConnectorUpdateState = 'REQUIRED' | 'AVAILABLE' | 'CURRENT';
 
@@ -98,25 +101,61 @@ export interface ConnectorReleaseView extends ConnectorRelease {
   newerThanYours: boolean;
 }
 
+/** Which releases the list shows: all when not said, only what came out since yours, or only the required ones. */
+export const VERSION_FILTERS = ['NEWER', 'REQUIRED'] as const;
+
+export interface ConnectorVersionsQuery {
+  /** Part of a version or of a line of what changed, in any capitals. */
+  search?: string;
+  show?: (typeof VERSION_FILTERS)[number];
+  cursor?: string;
+  limit?: number;
+}
+
 /**
  * The connector's version against this release's list (0.2.0 part 5-8c, D2-58): the version heard last from this company's paired
  * connector, the latest, the required minimum, the update notice (the same connectorUpdateOf as the setup and the connection card),
- * and every release newest first. A release is newer than yours when yours is below it; a version that is malformed or of the retired
- * 1.0 and 1.1 line counts as below every release; nothing heard marks none. A small fixed list from code: no paging.
+ * and the releases newest first. A release that is out is newer than yours when yours is below it; a version that is malformed or of
+ * the retired 1.0 and 1.1 line counts as below every one; nothing heard marks none.
+ *
+ * The releases are searched, filtered and given a page at a time (0.3.0, owner 23 Dec 2026), as every other list; the cursor is the
+ * last version of the page, so a release added meanwhile moves nothing. `newer` counts them all, whatever is searched.
  */
-export function connectorVersionsView(yours: string | null | undefined, minimum: string, releases: readonly ConnectorRelease[] = CONNECTOR_VERSIONS) {
+export function connectorVersionsView(yours: string | null | undefined, minimum: string, query: ConnectorVersionsQuery = {}, releases: readonly ConnectorRelease[] = CONNECTOR_VERSIONS) {
   const heard = (yours ?? '').trim() || null;
   const sorted = releases.filter((r) => parseVersion(r.version)).sort((a, b) => compareVersions(parseVersion(b.version)!, parseVersion(a.version)!));
-  const latest = latestConnectorVersion(minimum, sorted[0]?.version ?? KNOWN_LATEST_CONNECTOR_VERSION);
+  const latest = latestConnectorVersion(minimum, sorted.find((r) => r.released)?.version ?? KNOWN_LATEST_CONNECTOR_VERSION);
   const v = heard ? parseVersion(heard) : null;
-  const below = (release: string) => (!heard ? false : !v || retired(v) ? true : compareVersions(v, parseVersion(release)!) < 0);
-  const versions: ConnectorReleaseView[] = sorted.map((r) => ({ ...r, changes: [...r.changes], newerThanYours: below(r.version) }));
+  const newer = (r: ConnectorRelease) => !!heard && !!r.released && (!v || retired(v) || compareVersions(v, parseVersion(r.version)!) < 0);
+  const all: ConnectorReleaseView[] = sorted.map((r) => ({ ...r, changes: [...r.changes], newerThanYours: newer(r) }));
+
+  const words = query.search?.trim().toLowerCase();
+  const found = all.filter(
+    (r) =>
+      (!words || [r.version, ...r.changes].some((text) => text.toLowerCase().includes(words))) &&
+      (query.show !== 'NEWER' || r.newerThanYours) &&
+      (query.show !== 'REQUIRED' || r.required),
+  );
+  const limit = query.limit ?? DEFAULT_VERSIONS_PAGE;
+  const after = query.cursor ? versionOfCursor(query.cursor) : null;
+  const rest = after ? found.filter((r) => compareVersions(parseVersion(r.version)!, after) < 0) : found;
+  const versions = rest.slice(0, limit);
   return {
     yours: heard,
     latest,
     minimum,
     update: connectorUpdateOf(heard, minimum, latest),
-    newer: versions.filter((r) => r.newerThanYours).length,
+    newer: all.filter((r) => r.newerThanYours).length,
     versions,
+    pagination: { limit, totalItems: found.length },
+    nextCursor: rest.length > limit ? encodeCursor({ value: versions[limit - 1].version, id: versions[limit - 1].version }, 'version', 'desc') : null,
   };
+}
+
+const DEFAULT_VERSIONS_PAGE = 10;
+
+function versionOfCursor(cursor: string): Version {
+  const v = parseVersion(decodeCursor(cursor, 'version', 'desc').id);
+  if (!v) throw new BadRequestException({ error: 'INVALID_CURSOR', message: 'The cursor is not valid' });
+  return v;
 }

@@ -86,8 +86,9 @@ export class ConnectionsAdminService {
         const typed = body.tallyCompanyGuid?.trim() || null;
         const same = !!before && before.mode === mode && before.tallyCompanyName === tallyCompanyName && (!typed || !before.tallyCompanyGuid || typed === before.tallyCompanyGuid);
         // The GUID learned is kept when the same company is paired again (0.2.0 piece 12): a copy under the same name is still refused.
-        // Another company under that name is paired by naming its GUID, which starts a new epoch
-        const guid = typed ?? (same ? before!.tallyCompanyGuid : null);
+        // Another company under that name is paired by naming its GUID, which starts a new epoch. One Tally never showed (typed wrong) is
+        // not kept: an empty box then learns it from Tally (0.3.0 part E, T1; CTL on staging, 22 Dec 2026)
+        const guid = typed ?? (same && (await this.shownByTally(db, companyId, before!.tallyCompanyGuid)) ? before!.tallyCompanyGuid : null);
         await assertCompanyFree(db, companyId, tallyCompanyName!, guid);
         const history = !before ? {} : same ? {
           epoch: before.epoch, epochFloor: before.epochFloor, vchCounter: before.vchCounter, mstCounter: before.mstCounter, changeFloor: before.changeFloor, deletionsTo: before.deletionsTo, deletionsFrom: before.deletionsFrom,
@@ -132,6 +133,11 @@ export class ConnectionsAdminService {
     if (!app || app.type !== TALLY_CONNECTOR_TYPE) throw new NotFoundException({ error: ERROR_CODES.EXTERNAL_APP_NOT_FOUND, message: 'No Tally connector app has that client id. Create one on External apps first.' });
     if (app.status === 'DISABLED') throw new ConflictException({ error: ERROR_CODES.EXTERNAL_APP_DISABLED, message: 'That external app is disabled. Enable it on External apps, or create a new one.' });
     if (!(app.companies ?? []).includes(companyId)) throw new ForbiddenException({ error: ERROR_CODES.EXTERNAL_APP_COMPANY_NOT_ALLOWED, message: `That external app may not use ${companyId}. Add the book to the app on External apps first.` });
+  }
+
+  /** Whether a company with this id was ever found open in Tally by a pairing of this book: the id is then Tally's own, not a typing slip. */
+  private async shownByTally(db: Prisma.TransactionClient, companyId: string, guid: string | null): Promise<boolean> {
+    return !!guid && !!(await db.tallyConnection.findFirst({ where: { companyId, tallyCompanyGuid: guid, openAt: { not: null } }, select: { id: true } }));
   }
 
   /** Every customer's and supplier's key, read in pages. An owner that cannot be read now is filled in lazily by the scan. */

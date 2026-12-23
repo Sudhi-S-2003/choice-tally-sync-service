@@ -62,7 +62,12 @@ export const HOW_TO_FIX: Partial<Record<TallyErrorCode, string>> = {
 export interface TallyChipView {
   label: string;
   tone: 'slate' | 'emerald' | 'amber' | 'rose';
+  /** It is not in Tally and never goes there, so it gets no number from Tally: shown in place of "Number pending" (0.3.0 part E, T2). */
+  notSent?: true;
 }
+
+/** A document from before the sync start, with no job. */
+export const BEFORE_START_CHIP: TallyChipView = { label: 'Not sent to Tally: before the sync start', tone: 'slate', notSent: true };
 
 /** Confirmed in Tally; Tally stopped just after, and it could not be read again. */
 export const NOT_CHECKED_LABEL = 'In Tally, not checked again after a stop';
@@ -81,7 +86,7 @@ export function chipFor(s: TallyJobState, notChecked = false, standing?: Standin
     case 'SYNCED': case 'VERIFIED': return notChecked ? { label: NOT_CHECKED_LABEL, tone: 'amber' } : { label: 'In Tally', tone: 'emerald' };
     case 'FAILED': case 'DLQ': return { label: 'Failed: see supervisor', tone: 'rose' };
     case 'DRIFT': return { label: 'Differs from Tally: see supervisor', tone: 'amber' };
-    case 'RESOLVED': return { label: standing ? 'Settled by supervisor' : 'Not sent to Tally', tone: 'slate' };
+    case 'RESOLVED': return standing ? { label: 'Settled by supervisor', tone: 'slate' } : { label: 'Not sent to Tally', tone: 'slate', notSent: true };
     case 'SUPERSEDED': return null;
     case 'WITHDRAWN': return { label: 'Cancelled before it reached Tally', tone: 'slate' };
   }

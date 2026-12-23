@@ -17,6 +17,7 @@ import { ConnectionsService } from '../src/modules/tally/connections/connections
 import { ConsoleActionsService } from '../src/modules/tally/console/console-actions.service';
 import { ConsoleReadService } from '../src/modules/tally/console/console-read.service';
 import { DifferencesService } from '../src/modules/tally/console/differences.service';
+import { MissingLedgersService } from '../src/modules/tally/console/missing-ledgers.service';
 import { NameFixesService } from '../src/modules/tally/console/name-fixes.service';
 import { NightlyService } from '../src/modules/tally/console/nightly.service';
 import { NumberGapsService } from '../src/modules/tally/console/number-gaps.service';
@@ -88,6 +89,7 @@ export function services(prisma: PrismaClient, readers: FakeReaders, config = co
   const setup = new SetupService(db, connections, mapping, owners, requests, audit, config);
   const connector = new ConnectorService(db, queue, mapping, config, reads, writeBack, reconcile, counters, requests, alerts, wake, outcomes);
   const fixes = new NameFixesService(db, connections, queue, audit);
+  const missingLedgers = new MissingLedgersService(db, connections, queue, owners, audit);
   const commands = { calls: [] as any[], answer: (async () => ({ refused: false, docId: tid('doc'), docNo: 'NO' })) as any, async send(...args: any[]) { this.calls.push(args); return this.answer(...args); } };
   const bringIns = new BringInService(db, connections, mapping, owners, queue, audit, commands as any);
   const differences = new DifferencesService(db, queue, owners, audit, bringIns, reconcile);
@@ -95,7 +97,7 @@ export function services(prisma: PrismaClient, readers: FakeReaders, config = co
   const outcomeCheck = new TallyOutcomesWorker(config, db, outcomes);
   const openingBills = new OpeningBillsService(db, connections, requests, audit);
   const numberGaps = new NumberGapsService(db, connections, audit);
-  return { prisma: db, alertCheck, outcomes, outcomeCheck, readers, owners, mapping, queue, connections, audit, alerts, requests, reconcile, totals, nightly, pull, reads, counters, wake, writeBack, scan, read, actions, admin, setup, connector, fixes, bringIns, differences, openingBills, numberGaps, ledgerBalances };
+  return { prisma: db, alertCheck, outcomes, outcomeCheck, readers, owners, mapping, queue, connections, audit, alerts, requests, reconcile, totals, nightly, pull, reads, counters, wake, writeBack, scan, read, actions, admin, setup, connector, fixes, bringIns, differences, openingBills, numberGaps, ledgerBalances, missingLedgers };
 }
 
 /** A customer row by its readable key: the id is tid(key) (D2-22b), the code the key. */

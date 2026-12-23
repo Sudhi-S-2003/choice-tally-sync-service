@@ -9,6 +9,7 @@ import { clientOf, dropDatabases, emptyDatabase, makeDatabase, readerUrl, urlOf 
 import { checkTransitions } from './transitions';
 import { FakeReaders } from './fakes';
 import { FakeTally } from './fake-tally';
+import { KNOWN_LATEST_CONNECTOR_VERSION } from '../src/modules/tally/connector/connector-version';
 import { withCompanyLock } from '../src/modules/tally/queue/company-lock';
 import { addReceipt, addSale, ADMIN, billInTally, connectorOf, CLIENT, configOf, connOf, INSTANCE, customer, DAY, drain, externalAppRow, heard, hello, helloLight, helloWitness, HOUR, ist, ownerViews, pair, numberingIs, serve, serveReads, services, Services, sha, step } from './harness';
 import { seedId } from '../prisma/seed-ids';
@@ -2505,7 +2506,8 @@ it('a queued job wakes the waiting poll at once; an idle poll asks the database 
   await expireNow(w);
   await w.db.tallyJob.deleteMany({});
   w.a.wake.onModuleDestroy();
-  await Promise.all(polls);
+  // The other two may be handed the same job just as it is deleted here, which the service never does: how they end is not asked
+  await Promise.allSettled(polls);
 });
 
 it('freshness: what is heard, what waits, and "not answering since" when so', async () => {
@@ -3185,6 +3187,77 @@ it('piece 12 pairing guard: no two active connections hold one Tally company; th
   await w.a.admin.disable('CTL', ADMIN, old.id, 'a new PC');
   await w.a.admin.create('CTL', ADMIN, { clientId: CLIENT, mode: 'SIMULATED', syncStart: ist(daysAgo(1)), tallyCompanyName: w.tally.company } as any);
   expect((await connOf(w.a, 'CTL')).tallyCompanyGuid === 'guid-ctl-1', 'paired again: the GUID kept');
+});
+
+it('0.3.0 T1: an id Tally never showed (a company name typed there) is not kept when the box is left empty: the right one is learned', async () => {
+  const w = await world();
+  const again = async (tallyCompanyGuid?: string) => {
+    await w.a.admin.disable('CTL', ADMIN, (await connOf(w.a, 'CTL')).id, 'pair again');
+    await w.a.admin.create('CTL', ADMIN, { clientId: CLIENT, mode: 'SIMULATED', syncStart: ist(daysAgo(1)), tallyCompanyName: w.tally.company, tallyCompanyGuid } as any);
+  };
+  await again('CHOICE TRADE LINKS');
+  await helloAs(w, 'guid-real');
+  expect(!!(await connOf(w.a, 'CTL')).guidRefused, 'the name typed as an id: refused at the hello');
+  await again();
+  expect((await connOf(w.a, 'CTL')).tallyCompanyGuid === null, 'paired again with an empty box: the wrong id is gone');
+  await helloAs(w, 'guid-real');
+  const c = await connOf(w.a, 'CTL');
+  expect(c.tallyCompanyGuid === 'guid-real' && c.companyOpen && !c.guidRefused, 'learned from Tally, and open');
+  // Once Tally showed it, it is kept, also after two pairings with no hello between: a copy is still refused
+  await again();
+  await again();
+  await helloAs(w, 'guid-copy');
+  expect(!!(await connOf(w.a, 'CTL')).guidRefused && (await connOf(w.a, 'CTL')).tallyCompanyGuid === 'guid-real', 'an id Tally showed is kept: a copy is refused');
+});
+
+it('0.3.0 T5: the customers and suppliers Tally has no ledger for, before their first bill; Tally’s name or a new ledger settles each', async () => {
+  const w = await world();
+  const old = new Date(Date.now() - 3 * DAY);
+  const S = w.a.missingLedgers;
+  const party = (key: string, name: string) => ({ company_id: 'CTL', supplier_id: tid(key), code: key, name, tally_name: null, gstin: null, state_code: '32', address: 'Kochi', payment_terms_days: 30, sister_company: null, at: old, key: 'k', ready: true });
+  w.readers.add('v_tally_customers', customer('cust-b', 'Hotel Blue', old), customer('cust-c', 'hotel  CORAL', old), customer('cust-n', 'New Hotel', new Date()));
+  w.readers.add('v_tally_suppliers', party('sup-1', 'Kerala Traders'));
+  expect((await S.list('CTL', {})).read === false, 'nothing is said before Tally’s whole list is read');
+  await refused(() => S.make('CTL', ADMIN, 'CUSTOMER', tid('cust-b')), 'INVALID_STATE', 'nor done');
+  const ledgers = ['GST SALES', 'CGST', 'SGST', 'IGST', 'ROUNDED OFF', 'Trade Discount', 'CARRIAGE OUTWARDS', 'HOTEL SEA PEARL TVM', 'Hotel Coral'];
+  w.tally.masterList = ledgers.map((name) => ({ type: 'LEDGER', name, parent: 'Sundry Debtors' }));
+  const c = await connOf(w.a, 'CTL');
+  await w.a.requests.askMasters(w.db, c, new Date());
+  await serveReads(w.a, 'CTL', w.tally);
+  await scanNow(w.a);
+  const names = async (kind: 'CUSTOMER' | 'SUPPLIER' = 'CUSTOMER') => (await S.list('CTL', { kind })).items.map((i) => i.name).sort().join();
+  expect((await names()) === 'Hotel Blue,Hotel Sea Pearl', `the two old ones Tally lacks; not one spelt in other capitals, nor the new one whose ledger is on its way (${await names()})`);
+  expect((await names('SUPPLIER')) === 'Kerala Traders', 'the supplier too');
+  // One at a time: the cursor goes on where the page ended
+  const one = await S.list('CTL', { limit: 1 });
+  const two = await S.list('CTL', { limit: 1, cursor: one.nextCursor! });
+  expect(one.items.length === 1 && two.items.length === 1 && one.items[0].id !== two.items[0].id && !two.nextCursor, 'pages of one, none twice, none left');
+  // A bill stops meanwhile: settled with the name Tally holds, it goes
+  const sale = addSale(w.readers, 'CTL', 1);
+  await scanNow(w.a);
+  expect((await jobOf(w, sale.ref)).errorCode === 'NO_TALLY_NAME', 'its bill stops');
+  await refused(() => S.useName('CTL', ADMIN, 'CUSTOMER', tid('cust-CTL'), 'Not There'), 'NOT_IN_TALLY', 'a name Tally does not hold');
+  await S.useName('CTL', ADMIN, 'CUSTOMER', tid('cust-CTL'), 'hotel sea pearl tvm');
+  const freed = await jobOf(w, sale.ref);
+  expect(freed.state === 'QUEUED' && freed.payloadXml.includes('HOTEL SEA PEARL TVM'), `the bill goes, in Tally’s own spelling (${freed.state} ${freed.errorText ?? ''})`);
+  await refused(() => S.make('CTL', ADMIN, 'CUSTOMER', tid('cust-CTL')), 'INVALID_STATE', 'settled: nothing to make');
+  await refused(() => S.make('CTL', ADMIN, 'CUSTOMER', tid('nobody')), 'PARTY_NOT_FOUND', 'a customer nobody has');
+  // The other has its ledger made: sent once, whoever presses twice
+  await S.make('CTL', ADMIN, 'CUSTOMER', tid('cust-b'));
+  await refused(() => S.make('CTL', ADMIN, 'CUSTOMER', tid('cust-b')), 'LEDGER_SENT_BEFORE', 'pressed twice');
+  await S.make('CTL', ADMIN, 'SUPPLIER', tid('sup-1'));
+  const made = await w.db.tallyJob.findMany({ where: { lane: 'MASTER' }, orderBy: { docNo: 'asc' } });
+  expect(made.map((j: any) => `${j.docNo}:${j.action}`).join() === 'Hotel Blue:CREATE,Kerala Traders:CREATE,New Hotel:CREATE', `one ledger each (${made.map((j: any) => `${j.docNo}:${j.action}:${j.state}:${j.errorText ?? ''}`).join()})`);
+  expect((await names()) === '' && (await names('SUPPLIER')) === '', 'none left');
+  await drain(w.a, 'CTL', w.tally);
+  expect(w.tally.masters.filter((m) => m.name === 'Hotel Blue' || m.name === 'Kerala Traders').length === 2, 'both ledgers are in Tally');
+  await scanNow(w.a);
+  expect((await w.db.tallyJob.count({ where: { lane: 'MASTER' } })) === 3, 'the next round makes nothing again');
+  // One we sent that is gone from Tally: listed, never made a second time by itself
+  await w.db.tallyMasterName.deleteMany({ where: { companyId: 'CTL', name: 'Hotel Blue' } });
+  const gone = (await S.list('CTL', {})).items;
+  expect(gone.length === 1 && gone[0].name === 'Hotel Blue' && gone[0].madeBefore, `gone again: said, as one sent before (${JSON.stringify(gone)})`);
+  await refused(() => S.make('CTL', ADMIN, 'CUSTOMER', tid('cust-b')), 'LEDGER_SENT_BEFORE', 'never made twice');
 });
 
 it('piece 12 company change: a job with a person and the masters lane count as waiting; the GUID is kept and checked', async () => {
@@ -4269,7 +4342,7 @@ it('3-4 the guided setup: pairing reads the app from auth; the setup before and 
   expect(!(await states('choice.system.tally_connection_lost')), 'a pairing whose connector never said hello: shown by the setup, never by the lost alert');
   // CTL, paired and heard: the steps up to the hello are done; voucher types read (at pairing), master names not yet
   const ctl: any = await w.a.setup.view('CTL');
-  expect(ctl.steps.filter((s: any) => s.done).map((s: any) => s.key).join() === 'APP,ENROL,PAIR,HELLO' && ctl.connector.update?.state === 'CURRENT', `paired and heard (${JSON.stringify(ctl.steps)})`);
+  expect(ctl.steps.filter((s: any) => s.done).map((s: any) => s.key).join() === 'APP,ENROL,PAIR,HELLO' && ctl.connector.update?.state === (KNOWN_LATEST_CONNECTOR_VERSION === '0.2.0' ? 'CURRENT' : 'AVAILABLE'), `paired and heard (${JSON.stringify(ctl.steps)})`);
   expect(ctl.checks.filter((c: any) => c.area === 'VOUCHER_TYPE').every((c: any) => c.state === 'OK') && ctl.checks.filter((c: any) => c.area === 'LEDGER').every((c: any) => c.state === (c.key.startsWith('tenderBanks.') ? 'MISSING' : 'NOT_READ')), 'voucher types in Tally; ledgers not read yet; no bank chosen for any way of paying');
   expect(ctl.lists.types.readAt !== null && ctl.lists.masters.readAt === null && ctl.lists.masters.reading === false, 'when each list was read');
   // Read Tally's lists again: both asked once (read only, the fixed templates); Tally lacks one ledger
@@ -4292,7 +4365,7 @@ it('3-4 the guided setup: pairing reads the app from auth; the setup before and 
   await hello(w.a, 'CTL', w.tally, CLIENT, { connectorVersion: '0.1.9' });
   const old: any = await w.a.setup.view('CTL');
   const [listed]: any[] = (await w.a.admin.list('CTL', { limit: 5 })).items;
-  expect(old.connector.update?.state === 'REQUIRED' && listed.connectorUpdate?.state === 'REQUIRED' && listed.connectorUpdate.latest === '0.2.0', `update required (${JSON.stringify(listed.connectorUpdate)})`);
+  expect(old.connector.update?.state === 'REQUIRED' && listed.connectorUpdate?.state === 'REQUIRED' && listed.connectorUpdate.latest === KNOWN_LATEST_CONNECTOR_VERSION, `update required (${JSON.stringify(listed.connectorUpdate)})`);
   await run();
   await run();
   const UPDATE = 'choice.system.tally_connector_update_required';

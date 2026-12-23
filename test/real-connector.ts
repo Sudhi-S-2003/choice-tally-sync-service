@@ -17,6 +17,7 @@ import { clientOf, dropDatabases, makeDatabase, urlOf } from './db';
 import { FakeReaders } from './fakes';
 import { addSale, ADMIN, configOf, customer, DAY, ist, ownerViews, services } from './harness';
 import { GROWS_WITH_BOOKS } from '../src/modules/tally/pull/read-templates';
+import { KNOWN_LATEST_CONNECTOR_VERSION } from '../src/modules/tally/connector/connector-version';
 import { CONNECTOR_VERSIONS } from '../src/modules/tally/connector/connector-versions';
 import { refOf } from '../src/modules/tally/domain/rules';
 import { seedId } from '../prisma/seed-ids';
@@ -275,7 +276,7 @@ class AuthStub {
     const c = await conn();
     expect(c.connectorVersion === version && c.connectorProduct === 'FAKE' && c.tallyReachable && c.companyOpen, 'the hello is taken: version, product, company open');
     // D2-53: the connector's first version is 0.2.0, and the service's floor (MIN_CONNECTOR_VERSION 0.2.0) lets it work
-    expect(version === '0.2.0', `the connector built from its repository is 0.2.0 (it says ${version})`);
+    expect(version === CONNECTOR_VERSIONS[0].version, `the connector built from its repository is the newest of the list (it says ${version})`);
     const status = await until('the connector to write what the hello answered', () => {
       const f = join(dir, 'data', 'status.json');
       const s = existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : null;
@@ -301,9 +302,9 @@ class AuthStub {
     };
     const ok = await asPerson(['tally:manage']);
     const v = ok.body?.data ?? ok.body;
-    expect(ok.status === 200 && v?.paired === true && v?.yours === version && v?.latest === CONNECTOR_VERSIONS[0].version && v?.minimum === '0.2.0', `200: your connector ${version}, latest, required (${ok.status} ${JSON.stringify({ ...v, versions: v?.versions?.length })})`);
-    expect(Array.isArray(v?.versions) && v.versions.map((r: any) => r.version).join() === CONNECTOR_VERSIONS.map((r) => r.version).join() && v.versions.every((r: any) => Array.isArray(r.changes) && typeof r.newerThanYours === 'boolean'), 'the history, newest first, each with its lines and whether it is newer than yours');
-    expect(v?.update?.state === 'CURRENT' && v?.newer === 0, 'connector 0.2.0 is up to date: nothing newer');
+    expect(ok.status === 200 && v?.paired === true && v?.yours === version && v?.latest === KNOWN_LATEST_CONNECTOR_VERSION && v?.minimum === '0.2.0', `200: your connector ${version}, latest, required (${ok.status} ${JSON.stringify({ ...v, versions: v?.versions?.length })})`);
+    expect(Array.isArray(v?.versions) && v.versions.map((r: any) => r.version).join() === CONNECTOR_VERSIONS.slice(0, 10).map((r) => r.version).join() && v.versions.every((r: any) => Array.isArray(r.changes) && typeof r.newerThanYours === 'boolean'), 'the history, newest first, each with its lines and whether it is newer than yours');
+    expect(v?.update?.state === 'CURRENT' && v?.newer === 0, 'the newest connector is up to date: nothing newer');
     expect((await asPerson(['tally:view'])).status === 403, 'tally:view alone is refused (403)');
     expect((await asPerson(null)).status === 401, 'no token: 401');
   });

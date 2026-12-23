@@ -70,6 +70,18 @@ interface Round {
   visited: Set<string>;
 }
 
+/**
+ * A customer's key (<group>|<days>|<cycle>) that differs only by a group where there was none, with no move waiting: the ERP was told
+ * where Tally holds the ledger already (a customer CSV's tally_group). Nothing to alter; a move or a terms change still is.
+ */
+export function groupLearned(before: string | undefined, now: string, pending: string | null | undefined): boolean {
+  if (before === undefined || pending) return false;
+  const split = (key: string) => (key.includes('|') ? [key.slice(0, key.indexOf('|')), key.slice(key.indexOf('|'))] : [key, '']);
+  const [groupWas, termsWas] = split(before);
+  const [group, terms] = split(now);
+  return groupWas === '' && group !== '' && termsWas === terms;
+}
+
 /** What is kept of a view not read whole (tally_scan_states.viewFails), by its kind; '#round' for a round that failed as a whole. */
 interface ViewFail { since: string; rounds: number; code: string; rows: string[]; alertedAt: string | null }
 const ROUND = '#round';
@@ -511,6 +523,7 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
       // A customer whose change was taken back (or changed again) while its alteration waits: superseded at the end of the
       // round (demo syncOutbox, findTakenBack), never replaced by another alteration here; the next round queues afresh
       if (kind === 'LEDGER_CUSTOMER' && !rows[i].tally_group_pending && prev?.action === 'ALTER' && (prev.state === 'QUEUED' || prev.state === 'HELD')) continue;
+      if (kind === 'LEDGER_CUSTOMER' && groupLearned(prev?.key ?? baselines.get(ref), src.key, rows[i].tally_group_pending)) continue;
       const action = this.queue.decide(src, prev, { preBaseline: preBaseline && !prev, baselineKey: baselines.get(ref) ?? null });
       if (action) todo.push({ src, row: rows[i], action });
     }

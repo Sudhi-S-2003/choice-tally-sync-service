@@ -6,7 +6,7 @@ import { RequestUser } from '../../../common/decorators/current-user.decorator';
 import { isUuid } from '../../../common/utils/uuidv7.util';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { TALLY_AUDIT, TallyAuditService } from '../audit/tally-audit.service';
-import { connectorUpdateOf, connectorVersionsView, DEFAULT_MIN_CONNECTOR_VERSION, minConnectorVersionOf } from '../connector/connector-version';
+import { connectorUpdateOf, ConnectorVersionsQuery, connectorVersionsView, DEFAULT_MIN_CONNECTOR_VERSION, minConnectorVersionOf } from '../connector/connector-version';
 import { connectionView, fmtAt } from '../console/presenters';
 import { defaultSeries, retainsNumbers, TypeSeries } from '../domain/reconcile';
 import { SetupApp, setupChecks, setupSummary, TypeFound, WantedNames, wantedNames } from '../domain/setup-checks';
@@ -110,16 +110,16 @@ export class SetupService {
   /**
    * The connector's version and the version history (0.2.0 part 5-8c, D2-58; GET /tally/connector/versions): the version this company's
    * active pairing heard last (the connector's version is kept per pairing, so per company), the latest this release knows of, the
-   * required minimum (MIN_CONNECTOR_VERSION) and every connector release, newest first. One read of the active pairing by its company
-   * (tally_connections' active index, as `view`); the list is CONNECTOR_VERSIONS in code, a few entries: no paging.
+   * required minimum (MIN_CONNECTOR_VERSION) and the connector's releases, newest first, searched and a page at a time (0.3.0). One
+   * read of the active pairing by its company (tally_connections' active index, as `view`); the list is CONNECTOR_VERSIONS in code.
    */
-  async versions(companyId: string) {
+  async versions(companyId: string, query: ConnectorVersionsQuery = {}) {
     const conn = await this.connections.active(companyId);
     return {
       companyId,
       paired: !!conn,
       heardAt: fmtAt(conn?.lastHelloAt),
-      ...connectorVersionsView(conn?.connectorVersion ?? null, this.minimum),
+      ...connectorVersionsView(conn?.connectorVersion ?? null, this.minimum, query),
     };
   }
 

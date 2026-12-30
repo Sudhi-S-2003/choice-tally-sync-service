@@ -7,7 +7,7 @@ import {
 import { businessDateOf, fromDbDate, toDbDate } from '../../../common/utils/date.util';
 import type { AgstBill, AnyDoc, Book, BuiltVoucher, HeldNumber, MappingData, ParentBill, TallyAction, TallyErrorCode, TallyJobKind, TallyJobState } from '../domain/types';
 import { masterFallback } from '../domain/masters';
-import { billParents, buildFor, CarriedLaw, checkNamesInTally, directEntryFor, seriesOfDocNo, voucherTypeOf, yearSuffixed } from '../domain/vouchers';
+import { billParents, buildFor, CarriedLaw, checkNamesInTally, directEntryFor, noteSale, saleName, seriesOfDocNo, voucherTypeOf, yearSuffixed } from '../domain/vouchers';
 import { decode, esc, parseVoucher } from '../domain/xml';
 import { KnownNames, MappingService, spellingOf } from '../mapping/mapping.service';
 import { namesNowInTally } from '../mapping/renamed-in-tally';
@@ -522,7 +522,8 @@ export class QueueService {
       if (of.broughtIn && of.ref && laneOf(kind) === 'VOUCHER' && (action === 'ALTER' || action === 'CANCEL')) return await this.directEntryBuild(db, ctx, action, of.ref, b, baseDeps);
       // A credit note of a bill a person deleted or cancelled in Tally puts right the app alone: sent too, the customer would be credited
       // twice there. Closed with no payload; while nobody has settled the bill's difference it waits, as the bill may be sent again
-      const gone = doc.kind === 'CREDIT_NOTE' && doc.doc.h.order_id ? await this.billGone(db, ctx.conn, refOf(ctx.conn.companyId, 'SALES', doc.doc.h.order_id), of.ref) : null;
+      const against = doc.kind === 'CREDIT_NOTE' ? noteSale(doc.doc.h) : null;
+      const gone = against ? await this.billGone(db, ctx.conn, refOf(ctx.conn.companyId, 'SALES', against), of.ref) : null;
       if (gone) {
         return {
           docNo: b.docNo, docDate: b.docDate, party: b.party, voucherType: b.voucherType, voucherNo: null, payloadXml: '', remoteId: b.remoteId, seriesKey: b.seriesKey, seriesFy: b.seriesFy, seriesNo: b.seriesNo,
@@ -1690,7 +1691,7 @@ export function safeParse(xml: string): ParsedVoucher | null {
 
 function docNoOf(d: AnyDoc): string {
   switch (d.kind) {
-    case 'SALES': return d.doc.h.doc_no ?? d.doc.h.order_no ?? d.doc.h.doc_id;
+    case 'SALES': return saleName(d.doc.h);
     case 'RECEIPT': case 'PURCHASE': case 'SUPPLIER_PAYMENT': case 'CREDIT_NOTE': case 'STOCK_TRANSFER': case 'STOCK_DOC': return d.doc.h.doc_no ?? d.doc.h.doc_id;
     case 'CN_REFUND': return `${d.doc.cn_no ?? d.doc.doc_id} refund`;
     case 'PETTY_CASH': case 'CASH_TO_MD': case 'CONTRA': return d.doc.doc_no ?? d.doc.doc_id;

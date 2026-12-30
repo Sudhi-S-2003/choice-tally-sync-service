@@ -149,6 +149,12 @@ export interface SalesRow {
   round_off: number; grand_total: number;
   /** The bill's due date, computed once at invoicing and stored by order-sales (S2); null when it has none. */
   due_date: string | null;
+  /**
+   * One invoice per godown: an order with goods from several godowns has one invoice for each, each a row of its own with its own doc_id
+   * (the first one's is the order id), lines, money and number. order_id is the order; part_no counts from 1 to part_count. Absent on an
+   * owner's view from before this: one invoice, whose doc_id is the order id.
+   */
+  order_id?: string; part_no?: number; part_count?: number; godown_id?: string | null;
 }
 
 export interface SalesLineRow {
@@ -166,18 +172,23 @@ export interface InvoiceDocumentRow {
   company_id: string; order_id: string; document_id: string; doc_no: string | null; series_key: string | null; fy: string | null; series_no: number | null;
   invoice_date: string; einvoice_status: string | null; irn: string | null; ack_no: string | null; ack_date: Date | null; signed_qr: string | null;
   is_sandbox: boolean; cancelled_at: Date | null; key: string; invoiced_at: Date; eway_status?: string | null;
+  /** The sale it is the document of (SalesRow.doc_id): an order with several invoices has one document for each. Absent: the order's only one. */
+  doc_id?: string; part_no?: number;
 }
 
 export interface EwayBillRow {
   company_id: string; order_id: string; doc_type: string; status: string; ewb_no: string | null; generated_at: Date | null;
   vehicle_no: string | null; distance_km: number | null; valid_upto: Date | null; is_sandbox: boolean;
+  /** As InvoiceDocumentRow.doc_id. */
+  doc_id?: string; part_no?: number;
 }
 
 export interface ReceiptRow {
   company_id: string; doc_id: string; doc_no: string | null; customer_id: string; order_id: string | null; context: string | null; total: number;
   at: Date; ready: boolean; key: string;
 }
-export interface ReceiptAllocationRow { doc_id: string; allocation_id: string; bill_id: string; ref: string; amount: number; bill_order_id: string | null; bill_opening: boolean }
+/** bill_doc_id: the sale that made the bill (SalesRow.doc_id), one of its order's invoices; absent or null: the order's only one, bill_order_id. */
+export interface ReceiptAllocationRow { doc_id: string; allocation_id: string; bill_id: string; ref: string; amount: number; bill_order_id: string | null; bill_opening: boolean; bill_doc_id?: string | null }
 /** cheque_date: the date written on the cheque, a business date (a DATE, YYYY-MM-DD). */
 export interface ReceiptTenderRow { doc_id: string; component_id: string; mode: TenderMode; amount: number; reference: string | null; bank_name: string | null; cheque_date: string | null }
 
@@ -187,13 +198,15 @@ export interface CreditNoteRow {
   subtotal: number; cgst_amount: number; sgst_amount: number; igst_amount: number; discount_amount: number; round_off: number; total: number;
   on_account: number; refund_cash: boolean; cash_refunded: number; has_goods: boolean; inspection_id: string | null; inspected_at: Date | null;
   at: Date | null; ready: boolean; cancelled: boolean; key: string;
+  /** The invoice it is against (SalesRow.doc_id) where its order has several; absent or null: the order's only one, order_id. */
+  invoice_doc_id?: string | null;
 }
 export interface CreditNoteLineRow {
   doc_id: string; line_id: string; line_no: number; item_id: string; item_name: string | null; uom: string | null; order_item_id: string | null;
   qty: number | null; rate: number | null; gst_rate: number; taxable_amount: number; cgst_amount: number; sgst_amount: number; igst_amount: number;
   line_total: number; godown_id: string | null; good_qty: number | null; damaged_qty: number | null; not_received_qty: number | null;
 }
-export interface CreditNoteAllocationRow { doc_id: string; allocation_id: string; bill_id: string | null; ref: string; amount: number; source: string; created_at: Date; bill_order_id: string | null }
+export interface CreditNoteAllocationRow { doc_id: string; allocation_id: string; bill_id: string | null; ref: string; amount: number; source: string; created_at: Date; bill_order_id: string | null; bill_doc_id?: string | null }
 export interface CreditNoteDocumentRow { credit_note_id: string; status: string | null; irn: string | null; ack_no: string | null; ack_date: Date | null; signed_qr: string | null; is_sandbox: boolean; doc_no?: string | null }
 export interface ReturnLineRow {
   company_id: string; inspection_id: string; credit_note_id: string | null; status: string; inspected_at: Date | null; line_id: string;
@@ -303,7 +316,8 @@ export interface ParentBill { name: string | null; label: string; why?: string }
 export interface HeldNumber { number: string | null; pending: boolean; billById?: boolean }
 
 export interface SalesDoc { h: SalesRow; lines: SalesLineRow[]; document: InvoiceDocumentRow | null; eway: EwayBillRow | null }
-export interface ReceiptDoc { h: ReceiptRow; allocations: ReceiptAllocationRow[]; tenders: ReceiptTenderRow[]; order: SalesRow | null }
+/** `parts`: every invoice of the receipt's order in part order, only when it has more than one (one per godown); `order` is then the first. */
+export interface ReceiptDoc { h: ReceiptRow; allocations: ReceiptAllocationRow[]; tenders: ReceiptTenderRow[]; order: SalesRow | null; parts?: SalesRow[] }
 export interface PurchaseDoc { h: PurchaseBillRow; lines: PurchaseLineRow[]; split: PurchaseSplitRow[] }
 export interface SupplierPaymentDoc { h: SupplierPaymentRow; allocations: SupplierPaymentAllocationRow[] }
 /** Where Tally has a document's voucher: there, cancelled there (its number stays used), or no longer there (its number is free). */

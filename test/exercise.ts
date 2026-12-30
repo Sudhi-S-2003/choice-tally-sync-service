@@ -4180,6 +4180,241 @@ it('4-4 look again, the pure parts: a hole\'s numbers as Tally writes them (zero
   expect(Gaps44.LOOK_AGAIN_CHUNK === 100, 'a move re-audits at most one 100-row chunk');
 });
 
+// ---------------------------------------------------------------------------
+// One invoice per godown: an order with goods from several godowns has an invoice for each, each its own sale here
+// ---------------------------------------------------------------------------
+
+/** One part of an order as order-sales and compliance show it: its own lines' totals, freight, discount and the round-off it was given. */
+interface Part { godown: string; qty: number; freight: number; discount: number; roundOff: number }
+/** 7 x 52.50 from Chackai, 3 from World Market: 461.48 and 197.48, so 658.96, 659 to pay: 461 and 198. World Market's goes up by 0.52. */
+const PARTS: Part[] = [{ godown: 'gdn-chk', qty: 7, freight: 70, discount: 7, roundOff: -0.48 }, { godown: 'gdn-wm', qty: 3, freight: 30, discount: 3.3, roundOff: 0.52 }];
+/** The sale rows, lines and compliance documents of one order with an invoice per godown; the first invoice's id is the order's. */
+function partRows(company: string, no: number, when: Date, parts = PARTS) {
+  const order = tid(`order-${no}`);
+  return parts.map((p, k) => {
+    const l = lineAmounts(p.qty, 52.5, 5, false);
+    const t = orderTotals([l], p.freight, p.discount);
+    const id = k ? tid(`order-${no}-${k + 1}`) : order;
+    const docNo = `CR-${String(no + k).padStart(5, '0')}/26-27`;
+    return {
+      id, docNo, total: Math.round((t.grandTotal - t.roundOff + p.roundOff) * 100) / 100, ref: refOf(company, 'SALES', id),
+      head: {
+        company_id: company, doc_id: id, order_no: `SO-${no}`, doc_no: docNo, at: when, invoice_date: ist(when), ready: true, cancelled: false, revoked_at: null, status: 'COMPLETED_COUNTER', released_at: when, channel: 'RETAIL',
+        series_prefix: 'CR', price_level: 'CASH_AND_CARRY', customer_id: tid('cust-1'), customer_name: 'Hotel Sea Pearl', customer_gstin: null, sister_company: null, place_of_supply: '32', is_inter_state: false, delivery_required: false,
+        credit_amount: 0, subtotal: t.subtotal, cgst_amount: t.cgstAmount, sgst_amount: t.sgstAmount, igst_amount: 0, extra_charges: p.freight, discount_amount: p.discount, round_off: p.roundOff,
+        grand_total: Math.round((t.grandTotal - t.roundOff + p.roundOff) * 100) / 100, due_date: null, order_id: order, part_no: k + 1, part_count: parts.length, godown_id: tid(p.godown),
+      } as any,
+      line: { company_id: company, doc_id: id, order_id: order, line_id: tid(`${id}-1`), item_id: tid('item-1'), sku: null, item_name: 'Sugar 1kg', uom: 'Kg', hsn_code: '1701', godown_id: tid(p.godown), requested_qty: p.qty, verified_qty: p.qty, unit_price: 52.5, gst_rate: 5, taxable_amount: l.taxableAmount, cgst_amount: l.cgstAmount, sgst_amount: l.sgstAmount, igst_amount: 0, line_total: l.lineTotal } as any,
+      document: { company_id: company, order_id: order, doc_id: id, part_no: k + 1, document_id: tid(`doc-${id}`), doc_no: docNo, series_key: 'CR', fy: '26-27', series_no: no + k, invoice_date: ist(when), invoiced_at: when, einvoice_status: 'NOT_APPLICABLE', irn: null, ack_no: null, ack_date: null, signed_qr: null, is_sandbox: false, cancelled_at: null, key: '||' } as any,
+    };
+  });
+}
+/** That order in the owners' views, with a counter receipt for the whole of it, as order-sales takes it: one, naming the order. */
+function addParts(w: World, no: number, parts = PARTS) {
+  const when = new Date(w.now.getTime() - HOUR);
+  const rows = partRows('CTL', no, when, parts);
+  // Every row of the order goes in last first: nothing may lean on the order the owner's rows come in
+  for (const r of [...rows].reverse()) {
+    w.readers.add('v_tally_sales', r.head);
+    w.readers.add('v_tally_sales_lines', r.line);
+    w.readers.add('v_tally_invoice_documents', r.document);
+  }
+  const receiptId = tid(`rct-order-${no}`);
+  const total = rows.reduce((s, r) => s + r.total, 0);
+  w.readers.add('v_tally_receipts', { company_id: 'CTL', doc_id: receiptId, doc_no: `RCT-${no}`, customer_id: tid('cust-1'), order_id: rows[0].id, context: 'COUNTER', total, at: when, ready: true, key: '' });
+  w.readers.add('v_tally_receipt_tenders', { doc_id: receiptId, component_id: tid(`${receiptId}-1`), mode: 'CASH', amount: total, reference: null, bank_name: null, cheque_date: null });
+  return { rows, orderId: rows[0].id, receiptRef: refOf('CTL', 'RECEIPT', receiptId), receiptId, total };
+}
+const partyBills = (xml: string) => parseVoucher(xml).ledgers.find((l) => l.party)!.bills.map((x) => `${x.type} ${x.name} ${x.amount}`).join();
+
+it('one invoice per godown: two vouchers, each with its own lines, freight, discount, round-off (beyond 0.50 too) and bill; the receipt set against both, after both; an IRN and e-Way Bill land on their own', async () => {
+  const w = await world();
+  const { rows: [chk, wm], receiptRef, total } = addParts(w, 71);
+  expect(chk.total === 461 && wm.total === 198 && total === 659, `the example adds up (${chk.total} + ${wm.total})`);
+  await scanNow(w);
+  const [a, b] = [await jobOf(w, chk.ref), await jobOf(w, wm.ref)];
+  expect(!!a && !!b && a.id !== b.id && a.docNo === chk.docNo && b.docNo === wm.docNo, 'a sale voucher for each invoice, with its own number');
+  const read = (xml: string) => {
+    const p = parseVoucher(xml);
+    const led = (n: string) => p.ledgers.find((l) => l.ledger === n)?.amount ?? 0;
+    return [p.number, p.stock.map((x) => `${x.item} ${x.qty} ${x.amount}`).join(), led('CGST'), led('SGST'), led('CARRIAGE OUTWARDS'), led('Trade Discount'), led('ROUNDED OFF'), partyBills(xml), balanced(xml)].join(' | ');
+  };
+  // Goods 367.50 + 9.19 + 9.19 = 385.88, freight 70 + 6.30 + 6.30, less 7: 461.48. Goods 157.50 + 3.94 + 3.94 = 165.38, freight 30 + 2.70 + 2.70, less 3.30: 197.48
+  expect(read(a.payloadXml) === `${chk.docNo} | Sugar 1kg -7 367.5 | 15.49 | 15.49 | 70 | -7 | -0.48 | New Ref ${chk.docNo} -461 | true`, `Chackai's: ${read(a.payloadXml)}`);
+  expect(read(b.payloadXml) === `${wm.docNo} | WM-Sugar 1kg -3 157.5 | 6.64 | 6.64 | 30 | -3.3 | 0.52 | New Ref ${wm.docNo} -198 | true`, `World Market's: ${read(b.payloadXml)}`);
+  expect(a.payloadXml.includes(`REMOTEID="${chk.ref}"`) && b.payloadXml.includes(`REMOTEID="${wm.ref}"`), 'each under its own ERP reference');
+  let r = await jobOf(w, receiptRef);
+  expect(partyBills(r.payloadXml) === `Agst Ref ${chk.docNo} 461,Agst Ref ${wm.docNo} 198` && balanced(r.payloadXml), `one receipt, set against each bill (${partyBills(r.payloadXml)})`);
+  expect(r.state === 'HELD' && r.dependsOn.includes(a.id) && r.dependsOn.includes(b.id), 'held behind both sales');
+  // One of the two in Tally is not enough
+  for (let i = 0; i < 20 && (await jobOf(w, chk.ref)).state !== 'SYNCED'; i++) await step(w);
+  await scanNow(w);
+  r = await jobOf(w, receiptRef);
+  expect((await jobOf(w, chk.ref)).state === 'SYNCED' && (await jobOf(w, wm.ref)).state !== 'SYNCED' && r.state === 'HELD' && r.heldReason?.includes(wm.docNo), `the first in Tally: the receipt still waits for the second (${r.heldReason})`);
+  await drain(w);
+  expect((await jobOf(w, wm.ref)).state === 'SYNCED' && (await jobOf(w, receiptRef)).state === 'SYNCED', 'then the receipt goes');
+  // The second invoice's IRN and e-Way Bill come: its voucher is altered, the first one's is not touched
+  Object.assign(w.readers.views.get('v_tally_invoice_documents')!.find((d) => d.doc_id === wm.id)!, { einvoice_status: 'GENERATED', irn: 'IRN-WM', ack_no: '112010000000002', key: '222|KL01W2|IRN-WM' });
+  w.readers.add('v_tally_eway_bills', { company_id: 'CTL', order_id: chk.id, doc_id: wm.id, part_no: 2, doc_type: 'INV', status: 'ACTIVE', ewb_no: '222', generated_at: new Date(), vehicle_no: 'KL01W2', distance_km: 5, valid_upto: null, is_sandbox: false });
+  await scanNow(w);
+  const alter = await jobOf(w, wm.ref);
+  expect(alter.action === 'ALTER' && alter.payloadXml.includes('<IRN>IRN-WM</IRN>') && alter.payloadXml.includes('<BILLNUMBER>222</BILLNUMBER>') && partyBills(alter.payloadXml) === `New Ref ${wm.docNo} -198`, 'the second: one alteration with its IRN and e-Way Bill, its amounts as before');
+  expect((await jobsOf(w, chk.ref)).length === 1, 'the first: nothing');
+  await scanNow(w);
+  expect((await jobsOf(w, wm.ref)).length === 2 && (await jobsOf(w, receiptRef)).length === 1, 'scanned again: nothing new');
+});
+
+it('one invoice per godown: an event names the order and every invoice of it is queued, or cancelled, at once; an order with one invoice asks its owner nothing more', async () => {
+  const w = await world();
+  const { rows, orderId } = addParts(w, 81);
+  const one = addSale(w, { no: 90, receipt: false });
+  const asked: string[] = [];
+  const query = w.readers.query.bind(w.readers);
+  w.readers.query = (owner: string, sql: string, params?: unknown[]) => (asked.push(sql), query(owner, sql, params));
+  expect((await w.scan.queueNow('CTL', 'SALES', [one.id])) === 1 && !asked.some((q) => /v_tally_sales WHERE company_id = \$1 AND order_id/.test(q)), 'one invoice: the statements it always asked');
+  expect((await w.scan.queueNow('CTL', 'SALES', [orderId])) >= 2, 'the event of the order');
+  const jobs = await Promise.all(rows.map((r) => jobOf(w, r.ref)));
+  expect(jobs.every((j) => j?.action === 'CREATE') && jobs[0].seq < jobs[1].seq, 'both invoices queued, the first one first');
+  for (const r of w.readers.views.get('v_tally_sales')!) if (r.order_id === orderId) r.cancelled = true;
+  await w.scan.queueNow('CTL', 'SALES', [orderId]);
+  const after = await Promise.all(rows.map((r) => jobOf(w, r.ref)));
+  expect(after.every((j) => j.state === 'WITHDRAWN'), `the order cancelled: both withdrawn (${after.map((j) => j.state).join()})`);
+});
+
+it('one invoice per godown: the round-off is the invoice\'s own within a rupee, everything else is still checked; an only invoice is checked, and written, as before', async () => {
+  const b = book();
+  const [, wm] = partRows('CTL', 71, at);
+  const doc = (h: Record<string, unknown> = {}) => ({ h: { ...wm.head, ...h }, lines: [wm.line], document: wm.document, eway: null }) as any;
+  expect(balanced(V.salesVoucher(b, doc()).xml), 'as given: built');
+  await throws(() => V.salesVoucher(b, doc({ part_no: 1, part_count: 1 })), 'AMOUNT_MISMATCH', 'the same figures on an only invoice: a round-off past 0.50 is refused as before');
+  await throws(() => V.salesVoucher(b, doc({ grand_total: 199 })), 'AMOUNT_MISMATCH', 'a total that is not its lines, freight, discount and round-off');
+  await throws(() => V.salesVoucher(b, doc({ round_off: 1.52, grand_total: 199 })), 'AMOUNT_MISMATCH', 'a round-off of more than a rupee, though it adds up');
+  await throws(() => V.salesVoucher(b, doc({ round_off: 0.12, grand_total: 197.6 })), 'AMOUNT_MISMATCH', 'a total that is not whole rupees');
+  await throws(() => V.salesVoucher(b, doc({ subtotal: wm.head.subtotal + 1 })), 'AMOUNT_MISMATCH', 'a subtotal that is not its lines');
+  await throws(() => V.salesVoucher(b, { ...doc(), lines: [] }), 'AMOUNT_MISMATCH', 'its lines missing');
+  // The new columns on an order with one invoice change no byte
+  const plain = salesDoc(b, { extra_charges: 150, discount_amount: 40 });
+  const said = { ...plain, h: { ...plain.h, order_id: plain.h.doc_id, part_no: 1, part_count: 1, godown_id: null } };
+  expect(JSON.stringify(V.salesVoucher(b, said)) === JSON.stringify(V.salesVoucher(b, plain)), 'one invoice: the same voucher with the new columns and without');
+  // Not numbered yet: told apart by which invoice of the order each is
+  expect(V.saleName({ ...wm.head, doc_no: null }) === 'SO-71, invoice 2 of 2' && V.saleName({ ...plain.h, doc_no: null }) === 'SO-1' && V.saleName(wm.head) === wm.docNo, 'its name until it has a number');
+});
+
+it('one invoice per godown: a receipt fills the invoices in part order, the last takes the rest; allocations name their own invoice; it waits while one is missing', async () => {
+  const b = book();
+  const [chk, wm] = partRows('CTL', 71, at);
+  const receipt = (total: number, extra: Record<string, unknown> = {}) => ({
+    h: { company_id: 'CTL', doc_id: tid('r1'), doc_no: 'RCT-1', customer_id: tid('cust-1'), order_id: chk.id, context: 'COUNTER', total, at, ready: true, key: '' },
+    allocations: [], tenders: [{ doc_id: tid('r1'), component_id: tid('c'), mode: 'CASH', amount: total, reference: null, bank_name: null, cheque_date: null }], order: chk.head, parts: [chk.head, wm.head], ...extra,
+  }) as any;
+  for (const [total, bills] of [
+    [659, `Agst Ref ${chk.docNo} 461,Agst Ref ${wm.docNo} 198`],
+    [500.5, `Agst Ref ${chk.docNo} 461,Agst Ref ${wm.docNo} 39.5`],
+    [461, `Agst Ref ${chk.docNo} 461`],
+    [100, `Agst Ref ${chk.docNo} 100`],
+    [700, `Agst Ref ${chk.docNo} 461,Agst Ref ${wm.docNo} 239`],
+  ] as const) {
+    const v = V.receiptVoucher(b, receipt(total));
+    expect(partyBills(v.xml) === bills && balanced(v.xml) && v.parents.join() === [chk.ref, wm.ref].join(), `₹${total}: ${partyBills(v.xml)}`);
+    expect(v.agstBills?.map((x) => `${x.name} ${x.parent} ${x.opening}`).join() === bills.split(',').map((x) => (x.includes(chk.docNo) ? `${chk.docNo} ${chk.ref} false` : `${wm.docNo} ${wm.ref} false`)).join(), `₹${total}: each bill with the sale that makes it`);
+  }
+  const both = V.billParents('CTL', { kind: 'RECEIPT', doc: receipt(659) });
+  expect([...both].join('|') === `${chk.ref},invoice 1 of 2 of SO-71|${wm.ref},invoice 2 of 2 of SO-71`, `both bills are looked up (${[...both].join('|')})`);
+  // Named as Tally holds each; one not renamed yet and the whole receipt waits
+  const named = V.receiptVoucher({ ...b, bills: new Map([[chk.ref, { name: '7/26-27', label: 'x' }], [wm.ref, { name: '8/26-27', label: 'y' }]]) }, receipt(659));
+  expect(partyBills(named.xml) === 'Agst Ref 7/26-27 461,Agst Ref 8/26-27 198', 'each by the name Tally holds');
+  const waits = (d: any, bk = b) => { try { V.receiptVoucher(bk, d); return 'built'; } catch (e) { return e instanceof TallyWait ? e.message : `${e}`; } };
+  expect(waits(receipt(659), { ...b, bills: new Map([[chk.ref, { name: '7/26-27', label: 'x' }], [wm.ref, { name: null, label: 'invoice 2 of 2 of SO-71' }]]) }).includes('invoice 2 of 2 of SO-71'), 'the second bill not renamed yet: it waits');
+  expect(waits(receipt(659, { parts: undefined })) === 'Waits for the invoice of SO-71' && waits(receipt(659, { parts: [chk.head, { ...wm.head, ready: false }] })) === 'Waits for the invoice of SO-71', 'an invoice not there, or not ready: it waits, never all against the first');
+  // Allocations: each bill's own sale, by bill_doc_id; from an owner that does not say it, the order's first
+  const alloc = (id: string, ref: string, amount: number, bill_doc_id?: string | null) => ({ doc_id: tid('r1'), allocation_id: tid(id), bill_id: tid(`b-${id}`), ref, amount, bill_order_id: chk.id, bill_opening: false, bill_doc_id });
+  const allocated = receipt(300, { allocations: [alloc('a1', wm.docNo, 198, wm.id), alloc('a2', chk.docNo, 102, chk.id)] });
+  const v = V.receiptVoucher(b, allocated);
+  expect(partyBills(v.xml) === `Agst Ref ${wm.docNo} 198,Agst Ref ${chk.docNo} 102` && v.agstBills?.map((x) => x.parent).join() === [wm.ref, chk.ref].join(), `as allocated (${partyBills(v.xml)})`);
+  expect([...V.billParents('CTL', { kind: 'RECEIPT', doc: allocated }).keys()].join() === [wm.ref, chk.ref].join() && [...v.parents].sort().join() === [chk.ref, wm.ref].sort().join(), 'after both sales');
+  // A later collection names no order, only the second invoice's bill
+  const later = receipt(198, { order: null, parts: undefined, allocations: [alloc('a1', wm.docNo, 198, wm.id)] });
+  later.h.order_id = null;
+  expect(V.receiptVoucher(b, later).parents.join() === wm.ref, 'a collection on the second invoice: after that sale only');
+  expect(V.receiptVoucher(b, { ...later, allocations: [alloc('a1', chk.docNo, 198)] }).parents.join() === chk.ref, 'no bill_doc_id: the order\'s id, as before');
+});
+
+it('one invoice per godown: a credit note against the second invoice follows that sale, its bill and its date; one that does not say which is against the first', async () => {
+  const w = await world();
+  const { rows: [chk, wm] } = addParts(w, 71);
+  const base = creditNote(book(), { qty: 1, onAccount: 0 });
+  const add = (id: string, extra: Record<string, unknown>, bill: { ref: string; bill_doc_id?: string }) => {
+    w.readers.add('v_tally_credit_notes', { ...base.h, doc_id: tid(id), doc_no: null, series_no: null, fy: null, order_id: chk.id, ...extra });
+    w.readers.add('v_tally_credit_note_lines', { ...base.lines[0], doc_id: tid(id), line_id: tid(`${id}-1`), godown_id: tid('gdn-wm') });
+    w.readers.add('v_tally_credit_note_allocations', { doc_id: tid(id), allocation_id: tid(`${id}-a`), bill_id: tid(`bill-${bill.ref}`), amount: base.h.total, source: 'ISSUE', created_at: at, bill_order_id: chk.id, ...bill });
+  };
+  // A day later, so a date taken from the wrong invoice is seen
+  Object.assign(w.readers.views.get('v_tally_sales')!.find((r) => r.doc_id === wm.id)!, { invoice_date: '2026-12-02' });
+  Object.assign(w.readers.views.get('v_tally_sales')!.find((r) => r.doc_id === chk.id)!, { invoice_date: '2026-12-01' });
+  add('cn-wm', { invoice_doc_id: wm.id, invoice_no: wm.docNo }, { ref: wm.docNo, bill_doc_id: wm.id });
+  add('cn-old', { invoice_no: chk.docNo }, { ref: chk.docNo });
+  const ids = [tid('cn-wm'), tid('cn-old')];
+  const b = book('CTL', { numbering: numberedBy('CTL', 'TALLY') });
+  const docs = await w.owners.loadDocs(b, 'CREDIT_NOTE', await w.owners.headersByIds('CREDIT_NOTE', 'CTL', ids));
+  const [second, first] = ids.map((id) => ({ d: docs.get(id)!, v: V.creditNoteVoucher(b, docs.get(id)!.doc as any) }));
+  expect((second.d.doc as any).order?.doc_id === wm.id && second.v.parents.join() === wm.ref && second.v.parentLabels[wm.ref] === wm.docNo, 'after the second invoice\'s sale, and only that');
+  expect(partyBills(second.v.xml) === `Agst Ref ${wm.docNo} ${base.h.total}` && second.v.xml.includes(`<REFERENCE>${wm.docNo}</REFERENCE><REFERENCEDATE>20261202</REFERENCEDATE>`), `its bill, number and date (${partyBills(second.v.xml)})`);
+  expect([...V.billParents('CTL', second.d).keys()].join() === wm.ref, 'its bill is looked up by that sale');
+  expect((first.d.doc as any).order?.doc_id === chk.id && first.v.parents.join() === chk.ref && first.v.xml.includes('<REFERENCEDATE>20261201</REFERENCEDATE>'), 'no invoice named: the order\'s first');
+  // In the queue: held behind the second sale, never the first
+  Object.assign(w.readers.views.get('v_tally_credit_notes')!.find((n) => n.doc_id === tid('cn-wm'))!, { doc_no: 'CTL/CN-282/26-27', series_no: 282, fy: '26-27' });
+  w.readers.set('v_tally_credit_notes', w.readers.views.get('v_tally_credit_notes')!.filter((n) => n.doc_id === tid('cn-wm')));
+  await scanNow(w);
+  const [note, chkJob, wmJob] = await Promise.all([jobOf(w, refOf('CTL', 'CREDIT_NOTE', tid('cn-wm'))), jobOf(w, chk.ref), jobOf(w, wm.ref)]);
+  expect(note?.state === 'HELD' && note.dependsOn.includes(wmJob.id) && !note.dependsOn.includes(chkJob.id), `the note waits for its own invoice (${note?.state} ${note?.heldReason})`);
+});
+
+it('one invoice per godown: the credit note that finishes one of several invoices takes what is left of it, a round-off within a rupee; against an only invoice it is refused as before', async () => {
+  const b = book();
+  const [, wm] = partRows('CTL', 71, at);
+  // 124.38 of goods at 5%: 124.38 + 3.11 + 3.11 = 130.60, invoiced at 130. The nearest rupee is 131, a rupee more than the invoice
+  const l = lineAmounts(1, 124.38, 5, false);
+  const note = (order: any, h: Record<string, unknown> = {}) => {
+    const n = creditNote(b, { qty: 1, onAccount: 0 });
+    Object.assign(n.lines[0], { rate: 124.38, taxable_amount: l.taxableAmount, cgst_amount: l.cgstAmount, sgst_amount: l.sgstAmount, line_total: l.lineTotal });
+    Object.assign(n.h, { order_id: wm.head.order_id, invoice_doc_id: wm.id, invoice_no: wm.docNo, subtotal: l.taxableAmount, cgst_amount: l.cgstAmount, sgst_amount: l.sgstAmount, round_off: -0.6, total: 130 }, h);
+    n.allocations = [{ doc_id: tid('cn-1'), allocation_id: tid('ca1'), bill_id: tid('b1'), ref: wm.docNo, bill_order_id: wm.head.order_id, bill_doc_id: wm.id, amount: n.h.total }];
+    return { ...n, order };
+  };
+  expect(l.lineTotal === 130.6 && orderTotals([l]).grandTotal === 131, `the example: ${l.lineTotal}`);
+  const v = V.creditNoteVoucher(b, note(wm.head));
+  const p = parseVoucher(v.xml);
+  const led = (n: string) => p.ledgers.find((x) => x.ledger === n)?.amount;
+  expect(balanced(v.xml) && p.ledgers.find((x) => x.party)!.amount === 130 && led('CGST') === -3.11 && led('SGST') === -3.11 && led('ROUNDED OFF') === 0.6 && p.stock[0].amount === -124.38, `130 with 0.60 rounded off (${JSON.stringify(p.ledgers.map((x) => [x.ledger, x.amount]))})`);
+  expect(partyBills(v.xml) === `Agst Ref ${wm.docNo} 130` && v.parents.join() === wm.ref, 'the whole of what was left of that invoice\'s bill');
+  expect(balanced(V.creditNoteVoucher(b, note(wm.head, { round_off: 0.4, total: 131 })).xml), 'one that does not finish it: the nearest rupee, as ever');
+  // Everything else is still checked
+  await throws(() => V.creditNoteVoucher(b, note(wm.head, { total: 129 })), 'AMOUNT_MISMATCH', 'a total that is not its lines and round-off');
+  await throws(() => V.creditNoteVoucher(b, note(wm.head, { round_off: -1.6, total: 129 })), 'AMOUNT_MISMATCH', 'more than a rupee, though it adds up');
+  await throws(() => V.creditNoteVoucher(b, note(wm.head, { round_off: -0.1, total: 130.5 })), 'AMOUNT_MISMATCH', 'not whole rupees');
+  // An only invoice, an owner that does not say, and an invoice that is not shown: the nearest rupee, or refused with the words it always had
+  for (const [what, order] of [['an only invoice', { ...wm.head, part_no: 1, part_count: 1 }], ['an older view\'s row', { ...wm.head, part_no: undefined, part_count: undefined }], ['no invoice shown', null]] as const) {
+    let said = '';
+    try { V.creditNoteVoucher(b, note(order)); } catch (e: any) { said = `${e.code} ${e.message}`; }
+    expect(said === 'AMOUNT_MISMATCH CTL/CN-281/26-27: the total does not match the app\'s arithmetic.', `${what}: refused as before (${said})`);
+    expect(balanced(V.creditNoteVoucher(b, note(order, { round_off: 0.4, total: 131 })).xml), `${what}: the nearest rupee goes`);
+  }
+});
+
+it('one invoice per godown: each number of a series is looked up by its own sale', async () => {
+  const w = await world();
+  const { rows: [chk, wm] } = addParts(w, 71);
+  const numbers = async () => (await w.owners.issuedBetween('CTL', 'CR', '26-27', 70, 80)).map((i) => i.series_no).join();
+  expect((await numbers()) === '71,72', `both numbers (${await numbers()})`);
+  w.readers.views.get('v_tally_sales')!.find((r) => r.doc_id === wm.id)!.cancelled = true;
+  expect((await numbers()) === '71', 'the second one\'s sale cancelled: its number is not waited for, the first\'s is');
+  const keys = await w.owners.ownerKeys('SALES', 'CTL', [{ ...wm.head }, { ...chk.head }]);
+  Object.assign(w.readers.views.get('v_tally_invoice_documents')!.find((d) => d.doc_id === chk.id)!, { key: '|K|', einvoice_status: 'PENDING_RETRY' });
+  const settling = new Set<string>();
+  const now = await w.owners.ownerKeys('SALES', 'CTL', [{ ...wm.head }, { ...chk.head }], settling);
+  expect(keys?.get(chk.id) === '||' && now?.get(chk.id) === '|K|' && now?.get(wm.id) === '||' && [...settling].join() === chk.id, 'a sale\'s key, and what compliance still works on, are its own document\'s');
+});
+
 (async () => {
   // The streaming code's drain timers are unref'd (a stuck client must not hold the server open). A case that waits on one
   // has nothing else holding the event loop, and Node would exit quietly, with code 0, before the timer fires: every later

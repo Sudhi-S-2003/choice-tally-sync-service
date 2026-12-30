@@ -16,12 +16,12 @@
 // Pure: no I/O. A problem a person must fix throws TallyProblem; a document that cannot be built yet throws TallyWait.
 import { businessDateOf, daysBetween } from '../../../common/utils/date.util';
 import { financialYearOf as financialYearStartOf } from '../../../common/utils/financial-year.util';
-import { LineAmounts, lineAmounts, near, orderTotals, round2, round3 } from './calc';
+import { LineAmounts, lineAmounts, near, OrderTotals, orderTotals, round2, round3, withRoundOff } from './calc';
 import { isWmGodown, Names, resolveUnit, SALES_SERIES, SETTING_LABEL, SettingLedger, stateName, CREDIT_NOTE_SERIES, maskBank, onCreditNoteSeries } from './mapping';
 import { refOf, seriesFyOf, seriesNumber, TallyProblem, TallyWait, TypeNotRead } from './rules';
 import type {
   AgstBill, AnyDoc, BankMode, Book, BuiltVoucher, ContraRow, CreditNoteDoc, CustomerRow, GodownRow, ItemRow, MappingData, MdRow, PettyRow, ProblemSubject,
-  PurchaseDoc, ReceiptDoc, RefundRow, SalesDoc, StockDocDoc, SupplierPaymentDoc, SupplierRow, TallyAction, TallyJobKind, TenderMode, TransferDoc, UsedName,
+  PurchaseDoc, ReceiptDoc, RefundRow, SalesDoc, SalesRow, StockDocDoc, SupplierPaymentDoc, SupplierRow, TallyAction, TallyJobKind, TenderMode, TransferDoc, UsedName,
 } from './types';
 import { amt, esc, tag, tallyDate } from './xml';
 
@@ -169,21 +169,39 @@ function agstName(book: Book, parent: string | null, ownerRef: string | null | u
   return ownerRef;
 }
 
+/** One of several invoices of its order (one per godown): SalesRow.part_count. */
+const isPart = (h: Pick<SalesRow, 'part_count'>) => (h.part_count ?? 1) > 1;
+/** What a sale is called: its number, else its order; one of several invoices of the order, which of them too, or two would have one name. */
+export const saleName = (h: Pick<SalesRow, 'doc_id' | 'doc_no' | 'order_no' | 'part_no' | 'part_count'>): string =>
+  h.doc_no ?? (h.order_no && isPart(h) ? `${h.order_no}, invoice ${h.part_no} of ${h.part_count}` : h.order_no) ?? h.doc_id;
+/** What to call a sale that is waited for: "the invoice of SO-123", or "invoice 2 of 2 of SO-123". */
+const saleLabel = (h: SalesRow): string => (isPart(h) ? `invoice ${h.part_no} of ${h.part_count} of ${h.order_no ?? h.order_id}` : `the invoice of ${h.order_no ?? h.doc_id}`);
+/** The sale that made a bill: that invoice of its order, else (an owner that does not say which) the order's first, whose id is the order's. */
+const billSale = (a: { bill_doc_id?: string | null; bill_order_id: string | null }): string | null => a.bill_doc_id ?? a.bill_order_id;
+/** The sale a credit note is against, by the same rule. */
+export const noteSale = (h: { invoice_doc_id?: string | null; order_id: string | null }): string | null => h.invoice_doc_id ?? h.order_id;
+/** The invoices of a receipt's order, the first first; none while order-sales does not show it. */
+const salesOf = (d: ReceiptDoc): SalesRow[] => d.parts ?? (d.order ? [d.order] : []);
+
 /**
  * 0.2.0 step 4-1: the parents whose bills a document is set against (Agst Ref), each with what to call it: a receipt's sales (its
- * allocations' bills, or the counter order), a credit note's sales (its allocations' bills), a refund's credit note. Their bills are
- * looked up before the build (Book.bills, queue.service.ts parentBills).
+ * allocations' bills, or the counter order's invoices), a credit note's sales (its allocations' bills), a refund's credit note. Their
+ * bills are looked up before the build (Book.bills, queue.service.ts parentBills).
  */
 export function billParents(companyId: string, d: AnyDoc): Map<string, string> {
   const out = new Map<string, string>();
-  const sale = (orderId: string, label: string) => {
-    if (!out.has(refOf(companyId, 'SALES', orderId))) out.set(refOf(companyId, 'SALES', orderId), label);
+  const sale = (docId: string | null, label: string) => {
+    if (docId && !out.has(refOf(companyId, 'SALES', docId))) out.set(refOf(companyId, 'SALES', docId), label);
   };
   if (d.kind === 'RECEIPT') {
-    for (const a of d.doc.allocations) if (a.bill_order_id && !a.bill_opening) sale(a.bill_order_id, a.ref || 'its invoice');
-    if (!d.doc.allocations.length && d.doc.h.order_id) sale(d.doc.order?.doc_id ?? d.doc.h.order_id, `the invoice of ${d.doc.order?.order_no ?? d.doc.h.order_id}`);
+    for (const a of d.doc.allocations) if (!a.bill_opening) sale(billSale(a), a.ref || 'its invoice');
+    if (!d.doc.allocations.length && d.doc.h.order_id) {
+      const sales = salesOf(d.doc);
+      for (const s of sales) sale(s.doc_id, saleLabel(s));
+      if (!sales.length) sale(d.doc.h.order_id, `the invoice of ${d.doc.h.order_id}`);
+    }
   } else if (d.kind === 'CREDIT_NOTE') {
-    for (const a of d.doc.allocations) if (a.bill_order_id) sale(a.bill_order_id, a.ref || 'its invoice');
+    for (const a of d.doc.allocations) sale(billSale(a), a.ref || 'its invoice');
   } else if (d.kind === 'CN_REFUND') out.set(refOf(companyId, 'CREDIT_NOTE', d.doc.doc_id), d.doc.cn_no ?? 'its credit note');
   return out;
 }
@@ -415,13 +433,23 @@ interface StoredLine { gst_rate: number; taxable_amount: number; cgst_amount: nu
 /** A line's amounts as its owner stored them, exact: what the document says. */
 const storedLine = (l: StoredLine): LineAmounts => ({ taxableAmount: round2(l.taxable_amount), cgstAmount: round2(l.cgst_amount), sgstAmount: round2(l.sgst_amount), igstAmount: round2(l.igst_amount), lineTotal: round2(l.line_total) });
 
+/**
+ * The totals with the round-off the document was given (withRoundOff), for one of several invoices of an order (one per godown) and a
+ * credit note against one: up to a rupee either way. Its total must be whole rupees, as an only invoice's is, and the caller still
+ * checks it is the lines, tax, freight and discount with that round-off.
+ */
+function givenRoundOff(own: OrderTotals, roundOff: number, total: number, docName: string): OrderTotals {
+  if (Math.abs(roundOff) > 1 || !near(total, Math.round(total))) throw new TallyProblem('AMOUNT_MISMATCH', `${docName}: a round-off of ${roundOff} to ${total} is not one to whole rupees within a rupee.`);
+  return withRoundOff(own, roundOff);
+}
+
 export function salesVoucher(book: Book, d: SalesDoc, action: TallyAction = 'CREATE', carried?: CarriedLaw): BuiltVoucher {
   const b = new Build(book);
   const { h } = d;
   const m = book.mapping;
   if (!h.at) throw new TallyProblem('BUILD_FAILED', `${h.order_no ?? h.doc_id} has no invoice yet.`);
   // 0.2.0 step 3: an invoice may come unnumbered (Tally gives the number); it is named by its order until then
-  const docName = h.doc_no ?? h.order_no ?? h.doc_id;
+  const docName = saleName(h);
   const ref = refOf(book.companyId, 'SALES', h.doc_id);
   const c = b.customer(h.customer_id);
   const party = b.customerLedger(c);
@@ -433,7 +461,8 @@ export function salesVoucher(book: Book, d: SalesDoc, action: TallyAction = 'CRE
   const reference = h.doc_no ?? d.document?.doc_no ?? held;
   const lines = d.lines.map(storedLine);
   // Freight carries its GST at 18%, SAC 9965 (0.2.0 D2-52), split by the sale's supply
-  const t = orderTotals(lines, h.extra_charges, h.discount_amount ?? 0, h.is_inter_state);
+  const own = orderTotals(lines, h.extra_charges, h.discount_amount ?? 0, h.is_inter_state);
+  const t = isPart(h) ? givenRoundOff(own, h.round_off, h.grand_total, docName) : own;
   d.lines.forEach((i, k) => {
     const l = lineAmounts(i.requested_qty, i.unit_price, i.gst_rate, h.is_inter_state);
     if (!near(l.taxableAmount, i.taxable_amount) || !near(l.cgstAmount, i.cgst_amount) || !near(l.sgstAmount, i.sgst_amount) || !near(l.igstAmount, i.igst_amount)) {
@@ -517,15 +546,28 @@ export function receiptVoucher(book: Book, d: ReceiptDoc, action: TallyAction = 
   const c = b.customer(h.customer_id);
   const party = b.customerLedger(c);
   const date = dateOf(h.at);
-  let bills: { ref: string; amount: number }[];
+  let bills: { ref: string; amount: number; parent: string | null; opening: boolean }[];
   // 0.2.0 step 4-1: a bill of a sale of ours is named as Tally holds it, and only once it took Tally's number (agstName)
-  const saleOf = (orderId: string | null | undefined) => (orderId ? refOf(book.companyId, 'SALES', orderId) : null);
-  if (d.allocations.length) bills = d.allocations.map((a) => ({ ref: agstName(book, a.bill_opening ? null : saleOf(a.bill_order_id), a.ref, a.ref || 'its bill'), amount: a.amount }));
-  else if (h.order_id) {
-    // The counter mints the receipt before the invoice (plan section 3): its bill cannot be named yet, so it waits
-    const label = `the invoice of ${order?.order_no ?? h.order_id}`;
-    if (!order || !order.ready) throw new TallyWait(`Waits for ${label}`);
-    bills = [{ ref: agstName(book, saleOf(order.doc_id), order.doc_no, label), amount: h.total }];
+  const saleRef = (docId: string | null) => (docId ? refOf(book.companyId, 'SALES', docId) : null);
+  // Its order's invoices: one, or one per godown
+  const sales = salesOf(d);
+  if (d.allocations.length) {
+    bills = d.allocations.map((a) => {
+      const parent = a.bill_opening ? null : saleRef(billSale(a));
+      return { ref: agstName(book, parent, a.ref, a.ref || 'its bill'), amount: a.amount, parent, opening: !!a.bill_opening };
+    });
+  } else if (h.order_id) {
+    // The counter mints the receipt before the invoice (plan section 3): its bill cannot be named yet, so it waits. For every invoice of
+    // the order: with one of them missing, its money would be set against another's bill
+    if (!order || sales.length < (order.part_count ?? 1) || !sales.every((s) => s.ready)) throw new TallyWait(`Waits for the invoice of ${order?.order_no ?? h.order_id}`);
+    // Several: the money fills them in part order, each up to its value, and the last takes the rest, as order-sales and
+    // customer-receivables count it; one it does not reach is not named
+    let left = h.total;
+    bills = sales.flatMap((s, i) => {
+      const amount = i === sales.length - 1 ? left : Math.min(left, s.grand_total);
+      left = round2(left - amount);
+      return amount || sales.length === 1 ? [{ ref: agstName(book, saleRef(s.doc_id), s.doc_no, saleLabel(s)), amount, parent: saleRef(s.doc_id), opening: false }] : [];
+    });
   } else throw new TallyProblem('BUILD_FAILED', `${h.doc_no ?? 'The receipt'} settles no bill.`);
   const total = round2(d.tenders.reduce((s, x) => s + x.amount, 0));
   if (!near(total, h.total) || !near(total, round2(bills.reduce((s, x) => s + x.amount, 0)))) throw new TallyProblem('AMOUNT_MISMATCH', `${h.doc_no ?? 'The receipt'}: tenders, total and bills disagree.`);
@@ -554,19 +596,16 @@ export function receiptVoucher(book: Book, d: ReceiptDoc, action: TallyAction = 
   const parents = new Set<string>();
   const labels: Record<string, string> = {};
   // Open item 2: every bill set against, with the sale it waits for (null: an opening bill), so the queue checks those Tally may lack
-  const agst: AgstBill[] = [];
-  if (order) {
-    parents.add(refOf(book.companyId, 'SALES', order.doc_id));
-    labels[refOf(book.companyId, 'SALES', order.doc_id)] = `the invoice of ${order.order_no ?? order.doc_id}`;
-    if (!d.allocations.length) agst.push({ ledger: party, name: bills[0].ref, parent: refOf(book.companyId, 'SALES', order.doc_id), opening: false });
+  const agst: AgstBill[] = bills.map((x) => ({ ledger: party, name: x.ref, parent: x.parent, opening: x.opening }));
+  for (const s of sales) {
+    parents.add(refOf(book.companyId, 'SALES', s.doc_id));
+    labels[refOf(book.companyId, 'SALES', s.doc_id)] = saleLabel(s);
   }
   d.allocations.forEach((a, k) => {
-    const parent = a.bill_order_id && !a.bill_opening ? refOf(book.companyId, 'SALES', a.bill_order_id) : null;
-    if (parent) {
-      parents.add(parent);
-      labels[parent] ??= a.ref;
-    }
-    agst.push({ ledger: party, name: bills[k].ref, parent, opening: !!a.bill_opening });
+    const { parent } = bills[k];
+    if (!parent) return;
+    parents.add(parent);
+    labels[parent] ??= a.ref;
   });
   return b.done({
     xml: `${OPENING_TAG(action, type, ACCOUNTING_VIEW, ref, date, header)}${partyLine}${money}</VOUCHER>`,
@@ -725,7 +764,9 @@ export function creditNoteVoucher(book: Book, d: CreditNoteDoc, action: TallyAct
   const ref = refOf(book.companyId, 'CREDIT_NOTE', h.doc_id);
   const noteNo = noteNumber(book, d, type, ref, action, name, date);
   const lines = d.lines.map(storedLine);
-  const t = orderTotals(lines, 0, h.discount_amount ?? 0);
+  const own = orderTotals(lines, 0, h.discount_amount ?? 0);
+  // Against one of several invoices of an order, the note that finishes it takes exactly what is left of it (givenRoundOff)
+  const t = order && isPart(order) ? givenRoundOff(own, h.round_off, h.total, name) : own;
   if (!near(t.grandTotal, h.total) || !near(t.roundOff, h.round_off)) throw new TallyProblem('AMOUNT_MISMATCH', `${name}: the total does not match the app's arithmetic.`);
   const state = stateName(c.state_code) ?? 'Kerala';
   // A note follows its invoice's place of supply (0.2.0 D2-52, D8): the invoice's, which a Ship to may have moved
@@ -828,7 +869,7 @@ function noteBills(book: Book, d: CreditNoteDoc, own: string): string[] {
   const perBill = new Map<string, { ref: string; parent: string | null; amount: number }>();
   for (const a of d.allocations) {
     const key = a.bill_id ?? a.ref;
-    const cur = perBill.get(key) ?? { ref: a.ref, parent: a.bill_order_id ? refOf(book.companyId, 'SALES', a.bill_order_id) : null, amount: 0 };
+    const cur = perBill.get(key) ?? { ref: a.ref, parent: billSale(a) ? refOf(book.companyId, 'SALES', billSale(a)!) : null, amount: 0 };
     cur.amount = round2(cur.amount + a.amount);
     perBill.set(key, cur);
   }
@@ -857,14 +898,16 @@ function noteParents(book: Book, d: CreditNoteDoc): { parents: string[]; labels:
   const { h, order } = d;
   const parents = new Set<string>();
   const labels: Record<string, string> = {};
-  if (h.order_id) {
-    parents.add(refOf(book.companyId, 'SALES', h.order_id));
-    labels[refOf(book.companyId, 'SALES', h.order_id)] = h.invoice_no ?? `the invoice of ${order?.order_no ?? h.order_id}`;
+  const against = noteSale(h);
+  if (against) {
+    parents.add(refOf(book.companyId, 'SALES', against));
+    labels[refOf(book.companyId, 'SALES', against)] = h.invoice_no ?? (order ? saleLabel(order) : `the invoice of ${h.order_id ?? against}`);
   }
   for (const a of d.allocations) {
-    if (a.bill_order_id) {
-      parents.add(refOf(book.companyId, 'SALES', a.bill_order_id));
-      labels[refOf(book.companyId, 'SALES', a.bill_order_id)] ??= a.ref;
+    const sale = billSale(a);
+    if (sale) {
+      parents.add(refOf(book.companyId, 'SALES', sale));
+      labels[refOf(book.companyId, 'SALES', sale)] ??= a.ref;
     }
   }
   return { parents: [...parents], labels };

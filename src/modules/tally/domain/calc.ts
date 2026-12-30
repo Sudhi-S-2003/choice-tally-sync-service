@@ -71,3 +71,10 @@ export function orderTotals(lines: LineAmounts[], extraCharges = 0, discountAmou
     subtotal, cgstAmount, sgstAmount, igstAmount, extraCharges: freightGst.taxableAmount, freightGst, discountAmount: round2(discountAmount), roundOff: round2(grandTotal - raw), grandTotal,
   };
 }
+
+/**
+ * The same totals with the round-off a document was given, not the one to its own nearest rupee: one of several invoices of an order
+ * (one per godown), or a credit note against one. The order's total was rounded once and the invoices' whole rupees add up to it, so one
+ * of them may be rounded by more than half a rupee, and the note that finishes it takes exactly what is left. Nothing else changes.
+ */
+export const withRoundOff = (t: OrderTotals, roundOff: number): OrderTotals => ({ ...t, roundOff: round2(roundOff), grandTotal: round2(t.grandTotal - t.roundOff + roundOff) });

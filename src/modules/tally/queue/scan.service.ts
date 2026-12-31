@@ -560,7 +560,8 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
    * under the company's lock (decideRows, createFor), so a job a round or another pod made meanwhile is never made twice. The masters
    * they need that have no job yet go first, as in a round, so a sale for a new customer does not reach Tally before its ledger. The
    * holds of what was made are worked out in the same transaction (refreshAfter: what it waits for, its series), so nothing goes out of
-   * order before the round's tail. At most EVENT_IDS documents a call; the round is the safety net for anything an event missed.
+   * order before the round's tail. At most EVENT_IDS documents a call; the round is the safety net for anything an event missed. An event
+   * names a sale by its order: an order with several invoices (one per godown) has all of them looked at, a cancel's too.
    * Returns the jobs made or withdrawn.
    */
   async queueNow(companyId: string, kind: TallyJobKind, docIds: string[], now = new Date()): Promise<number> {
@@ -569,7 +570,8 @@ export class ScanService implements OnApplicationBootstrap, OnModuleDestroy {
     const conn = await this.prisma.tallyConnection.findFirst({ where: { companyId, status: 'ACTIVE' } });
     if (!conn) return 0;
     const ctx = await this.queue.context(this.prisma, conn, now, { stamp: true });
-    const rows = await this.owners.headersByIds(kind, companyId, ids);
+    const named = await this.owners.headersByIds(kind, companyId, ids);
+    const rows = kind === 'SALES' ? await this.owners.allInvoices(companyId, named) : named;
     if (!rows.length) return 0;
     ctx.parents = new Map();
     const plan = await this.plan(ctx, kind, rows);

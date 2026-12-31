@@ -4613,6 +4613,51 @@ it('4-1 a receipt set against an unnumbered sale waits until the sale\'s bill ta
   expect(sent.state === 'SYNCED' && !!r && billIn(r.xml, N) && !billIn(r.xml, x.id), `after the rename: set against bill 1 (${sent.state} ${sent.heldReason})`);
 });
 
+it('one invoice per godown, numbered by Tally: each takes its own number, told for its own document, and its own IRN; the order\'s receipt waits until both bills have their names, then goes against each', async () => {
+  const w = await world();
+  await numberingIs(w.a, 'CTL', w.tally, 'Automatic');
+  w.tally.suffix = 'YEAR';
+  // Order SO-1 with two invoices: the first has the order's id, the second an id of its own; compliance has a document for each
+  const [x, y] = [unnumbered(w, 1), unnumbered(w, 2)];
+  const order = { order_no: 'SO-1', order_id: x.id, part_count: 2 };
+  Object.assign(x.head, order, { part_no: 1, godown_id: tid('gdn-chk') });
+  Object.assign(y.head, order, { part_no: 2, godown_id: tid('gdn-wm') });
+  Object.assign(x.doc, { doc_id: x.id, part_no: 1 });
+  Object.assign(y.doc, { order_id: x.id, doc_id: y.id, part_no: 2 });
+  const rid = tid('rct-godowns');
+  const rRef = `choice-erp:CTL:RECEIPT:${rid}`;
+  w.readers.add('v_tally_receipts', { company_id: 'CTL', doc_id: rid, doc_no: null, customer_id: tid('cust-CTL'), order_id: x.id, context: 'COUNTER', total: x.total + y.total, at: new Date(Date.now() - HOUR), ready: true, key: '' });
+  w.readers.add('v_tally_receipt_tenders', { doc_id: rid, component_id: tid('rct-godowns-1'), mode: 'CASH', amount: x.total + y.total, reference: null, bank_name: null, cheque_date: null });
+  await scanNow(w.a);
+  const made = await Promise.all([x, y].map((s) => jobOf(w, s.ref)));
+  expect(made.map((j) => j.docNo).join() === 'SO-1, invoice 1 of 2,SO-1, invoice 2 of 2' && made.map((j) => j.billName).join() === [x.id, y.id].join(), `told apart before they have numbers, each bill by its own id (${made.map((j) => `${j.docNo} ${j.billName}`).join('; ')})`);
+  expect((await jobOf(w, rRef)).state === 'HELD' && (await jobOf(w, rRef)).payloadXml === '', 'the receipt waits, not built');
+  await drain(w.a, 'CTL', w.tally);
+  const [nx, ny] = (await Promise.all([x, y].map((s) => jobOf(w, s.ref)))).map((j) => j.tallyNumber as string);
+  expect(!!nx && !!ny && nx !== ny, `two numbers from Tally (${nx}, ${ny})`);
+  const numbered = await told(w, 'voucher_numbered');
+  expect(numbered.length === 2 && [[x, nx], [y, ny]].every(([s, n]: any) => numbered.some((e: any) => e.kind === 'SALES' && e.docId === s.id && e.number === n && e.erpRef === s.ref)), `each told for its own document (${JSON.stringify(numbered.map((e: any) => [e.docId, e.number]))})`);
+  // The first has its number and IRN in the app: its bill is renamed. The second's is not, so the receipt still waits
+  complianceHas(x, nx, 'IRN-CHK');
+  for (let i = 0; i < 2; i++) {
+    await scanNow(w.a);
+    await drain(w.a, 'CTL', w.tally);
+  }
+  const waiting = await jobOf(w, rRef);
+  expect(billIn(w.tally.holding(x.ref)[0].xml, nx) && waiting.state === 'HELD' && waiting.payloadXml === '' && /invoice 2 of 2 of SO-1/.test(waiting.heldReason ?? ''), `one bill renamed is not enough (${waiting.state} ${waiting.heldReason})`);
+  complianceHas(y, ny, 'IRN-WM');
+  for (let i = 0; i < 2; i++) {
+    await scanNow(w.a);
+    await drain(w.a, 'CTL', w.tally);
+  }
+  const [vx, vy] = [w.tally.holding(x.ref)[0], w.tally.holding(y.ref)[0]];
+  expect(vx.xml.includes('<IRN>IRN-CHK</IRN>') && vy.xml.includes('<IRN>IRN-WM</IRN>') && billIn(vy.xml, ny) && vx.number === nx && vy.number === ny, 'each voucher with its own IRN, bill and number');
+  const r = w.tally.holding(rRef)[0];
+  expect((await jobOf(w, rRef)).state === 'SYNCED' && !!r && billIn(r.xml, nx) && billIn(r.xml, ny) && !billIn(r.xml, x.id) && r.xml.indexOf(`<NAME>${nx}</NAME>`) < r.xml.indexOf(`<NAME>${ny}</NAME>`), 'the receipt: set against both, the first invoice first');
+  await scanNow(w.a);
+  expect((await jobsOf(w, x.ref)).length === 2 && (await jobsOf(w, y.ref)).length === 2 && (await jobsOf(w, rRef)).length === 1, 'scanned again: nothing new');
+});
+
 // 0.2.0 step 5-1: a Tally number is unique per series and financial year. The bill's rename (4-1) takes Tally's number only when it
 // carries the document's own year as its suffix; a plain number, or another year's, leaves the bill named by the document id for good.
 // A look-up by number takes only a voucher of the job's financial year: two vouchers with one number in two years are never confused

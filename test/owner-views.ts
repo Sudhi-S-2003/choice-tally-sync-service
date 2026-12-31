@@ -69,6 +69,8 @@ class WatchedReaders extends ContractReadersService {
   for (const kind of ['LEDGER_CUSTOMER', 'LEDGER_SUPPLIER', 'STOCK_ITEM'] as const) await runs(`${kind}: by name`, () => s.mastersByNames(kind, C, ['x'], [NIL_UUID]));
   const header = { company_id: C, doc_id: NIL_UUID, doc_no: 'n', customer_id: NIL_UUID, supplier_id: NIL_UUID, order_id: NIL_UUID, inspection_id: NIL_UUID, item_id: NIL_UUID, at: now };
   for (const src of SOURCES) await runs(`${src.kind}: its details`, () => s.loadDocs(book(), src.kind as TallyJobKind, [header]));
+  // One invoice per godown: read by the order only when a sale says its order has several, so a header that says so is given
+  await runs('every invoice of an order', () => s.allInvoices(C, [{ ...header, order_no: 'SO', part_no: 1, part_count: 2 } as any]));
   await runs('parties and items', () => s.ensureParties(book(), { customers: [NIL_UUID], suppliers: [NIL_UUID], items: [NIL_UUID] }));
   await runs('the SALES key', () => s.salesKeys(C, [NIL_UUID], new Map()));
   // 0.2.0 piece 13a: a credit note's e-Invoice state in its key (the statement its details read too)

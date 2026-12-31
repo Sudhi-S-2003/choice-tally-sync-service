@@ -12,7 +12,7 @@ const SRC = join(__dirname, '..', 'src');
 
 /** Reads with no LIMIT whose rows are fixed by what they are: file, a piece of the read, and why. Each must still be found. */
 const FIXED: [string, RegExp, string][] = [
-  ['sources/owner-reader.service.ts', /FROM v_tally_(customers|suppliers|items|sales) WHERE company_id = \$1 AND \w+ = ANY/, 'masters or sales by id: at most 500 ids a statement, one row an id'],
+  ['sources/owner-reader.service.ts', /FROM v_tally_(customers|suppliers|items|sales) WHERE company_id = \$1 AND \w+ = ANY/, 'masters or sales by id: at most 500 ids a statement, one row an id (sales by their order: one row an invoice, one a godown at most)'],
   ['sources/owner-reader.service.ts', /FROM v_tally_\w*balances WHERE company_id = \$1 AND (supplier_id|customer_id) = ANY/, 'balances by id: at most 500 ids a statement, one row an id'],
   ['sources/owner-reader.service.ts', /FROM v_tally_item_quantities WHERE company_id = \$1 AND item_id = ANY/, 'quantities by item: at most 500 items a statement, one row a godown (a company has some tens)'],
   ['sources/owner-reader.service.ts', /FROM v_(tally|stock|analytics|credit)\w* WHERE (company_id = \$1 AND )?(doc_id|order_id|inspection_id|credit_note_id) = ANY/, 'the lines of at most 500 documents a statement: a document has its own lines'],

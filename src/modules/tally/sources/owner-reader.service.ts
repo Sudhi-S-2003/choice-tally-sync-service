@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { creditNotePrefix } from '../domain/mapping';
+import { noteSale, saleName } from '../domain/vouchers';
 import { businessDateOf } from '../../../common/utils/date.util';
 import { ContractReadersService, Owner } from '../../../infrastructure/readers/contract-readers.service';
 import type {
@@ -124,6 +125,14 @@ const groupBy = <T>(rows: T[], key: (r: T) => string) => {
   return m;
 };
 
+/**
+ * One invoice per godown: an order with goods from several godowns has several invoices, and compliance's rows of them share its
+ * order_id. They are read by the order (compliance's index, and an owner's view from before this has only that) and each is told apart
+ * by doc_id, the sale it is of: an IRN or e-Way Bill never lands on another godown's voucher. No doc_id: the order's only invoice.
+ */
+const orderOf = (r: Pick<SalesRow, 'doc_id' | 'order_id'>): string => r.order_id ?? r.doc_id;
+const saleOf = (r: { doc_id?: string; order_id: string }): string => r.doc_id ?? r.order_id;
+
 /** A credit note's document read for its key and its voucher: the very statement loadDocs runs (one statement on the view to prove). */
 const CREDIT_NOTE_DOCUMENTS = 'SELECT credit_note_id, status, irn, ack_no, ack_date, signed_qr, is_sandbox, doc_no FROM v_credit_note_documents WHERE credit_note_id = ANY($1::uuid[])';
 
@@ -171,18 +180,18 @@ export class OwnerReaderService {
     return this.readers.query(s.owner, `SELECT * FROM ${s.view} WHERE (company_id, ${s.idCol}) > ($1, $2) AND company_id <= $1 ORDER BY company_id, ${s.idCol} LIMIT ${PAGE}`, [companyId, afterId || NIL_UUID]);
   }
 
-  /** The SALES key lives in compliance (contracts 2.1): e-Way Bill number, vehicle and IRN. No row yet: '||'. */
-  async salesKeys(companyId: string, orderIds: string[], docNos: Map<string, string | null>, settling?: Set<string>): Promise<Map<string, string>> {
+  /** The SALES key lives in compliance (contracts 2.1): e-Way Bill number, vehicle and IRN, by sale. No row yet: '||'. `orderIds`: the sales' orders, where not their own ids (orderOf). */
+  async salesKeys(companyId: string, docIds: string[], docNos: Map<string, string | null>, settling?: Set<string>, orderIds = docIds): Promise<Map<string, string>> {
     const rows = await this.byIds<InvoiceDocumentRow>('compliance', 'SELECT * FROM v_tally_invoice_documents WHERE company_id = $1 AND order_id = ANY($2::uuid[]) ORDER BY order_id, invoiced_at DESC, document_id DESC', companyId, orderIds);
     const out = new Map<string, string>();
-    for (const [orderId, docs] of groupBy(rows, (r) => r.order_id)) {
-      const doc = pickDocument(docs, docNos.get(orderId) ?? null);
-      out.set(orderId, doc?.key ?? '||');
+    for (const [docId, docs] of groupBy(rows, (r) => saleOf(r))) {
+      const doc = pickDocument(docs, docNos.get(docId) ?? null);
+      out.set(docId, doc?.key ?? '||');
       // 0.2.0 step 4-1: compliance still fills its number, or asks the IRN or the e-Way Bill (contracts 2.1)
-      if (doc && (doc.doc_no == null || doc.einvoice_status === SETTLING_STATUS || doc.eway_status === SETTLING_STATUS)) settling?.add(orderId);
+      if (doc && (doc.doc_no == null || doc.einvoice_status === SETTLING_STATUS || doc.eway_status === SETTLING_STATUS)) settling?.add(docId);
     }
     // No compliance document yet: it is still being made
-    if (settling) for (const id of orderIds) if (!out.has(id)) settling.add(id);
+    if (settling) for (const id of docIds) if (!out.has(id)) settling.add(id);
     return out;
   }
 
@@ -204,7 +213,7 @@ export class OwnerReaderService {
    * alteration waits for it (scan.service.ts renameKeys).
    */
   async ownerKeys(kind: TallyJobKind, companyId: string, rows: any[], settling?: Set<string>): Promise<Map<string, string> | undefined> {
-    if (kind === 'SALES') return this.salesKeys(companyId, rows.map((r) => r.doc_id), new Map(rows.map((r) => [r.doc_id, r.doc_no])), settling);
+    if (kind === 'SALES') return this.salesKeys(companyId, rows.map((r) => r.doc_id), new Map(rows.map((r) => [r.doc_id, r.doc_no])), settling, rows.map(orderOf));
     if (kind === 'CREDIT_NOTE') return this.creditNoteKeys(rows.map((r) => r.doc_id), settling);
     return undefined;
   }
@@ -225,7 +234,7 @@ export class OwnerReaderService {
       case 'STOCK_ITEM':
         return { kind, docId: row.item_id, docNo: row.tally_name ?? row.name, at: row.at, key: row.key ?? '', ready: row.ready !== false, cancelled: false };
       case 'SALES':
-        return { kind, docId: row.doc_id, docNo: row.doc_no ?? row.order_no ?? row.doc_id, at: row.at, key: ownerKey ?? '||', ready: !!row.ready, cancelled: !!row.cancelled };
+        return { kind, docId: row.doc_id, docNo: saleName(row), at: row.at, key: ownerKey ?? '||', ready: !!row.ready, cancelled: !!row.cancelled };
       case 'CN_REFUND':
         return { kind, docId: row.doc_id, docNo: `${row.cn_no} refund`, at: row.at, key: row.key ?? '', ready: !!row.ready, cancelled: !!row.cancelled };
       case 'CREDIT_NOTE':
@@ -335,6 +344,19 @@ export class OwnerReaderService {
   }
 
   /**
+   * These sales, with every other invoice of an order that has several (one per godown, SalesRow.part_count), each order's in part order:
+   * what an event or a receipt names by its order alone is about all of them. Read only when a sale says so: an order with one invoice
+   * costs no statement more.
+   */
+  async allInvoices(companyId: string, sales: SalesRow[]): Promise<SalesRow[]> {
+    const orders = sales.filter((s) => (s.part_count ?? 1) > 1).map(orderOf);
+    if (!orders.length) return sales;
+    const parts = await this.byIds<SalesRow>('order', 'SELECT * FROM v_tally_sales WHERE company_id = $1 AND order_id = ANY($2::uuid[]) ORDER BY order_id, part_no', companyId, orders);
+    const read = new Set(parts.map((p) => p.doc_id));
+    return [...sales.filter((s) => !read.has(s.doc_id)), ...parts];
+  }
+
+  /**
    * Each header with the details its voucher needs, read in a few statements per page. The book gains the parties and items
    * the documents name. A header with no doc id in the result had nothing to build.
    */
@@ -365,14 +387,15 @@ export class OwnerReaderService {
         break;
       case 'SALES': {
         const hs = headers as SalesRow[];
+        const orderIds = hs.map(orderOf);
         const [lines, docs, eways] = await Promise.all([
           this.byIds<SalesLineRow>('order', 'SELECT * FROM v_tally_sales_lines WHERE doc_id = ANY($1::uuid[]) ORDER BY doc_id, line_id', null, ids),
-          this.byIds<InvoiceDocumentRow>('compliance', 'SELECT * FROM v_tally_invoice_documents WHERE company_id = $1 AND order_id = ANY($2::uuid[]) ORDER BY order_id, invoiced_at DESC, document_id DESC', company, ids),
-          this.byIds<EwayBillRow>('compliance', "SELECT * FROM v_tally_eway_bills WHERE company_id = $1 AND order_id = ANY($2::uuid[]) AND doc_type = 'INV'", company, ids),
+          this.byIds<InvoiceDocumentRow>('compliance', 'SELECT * FROM v_tally_invoice_documents WHERE company_id = $1 AND order_id = ANY($2::uuid[]) ORDER BY order_id, invoiced_at DESC, document_id DESC', company, orderIds),
+          this.byIds<EwayBillRow>('compliance', "SELECT * FROM v_tally_eway_bills WHERE company_id = $1 AND order_id = ANY($2::uuid[]) AND doc_type = 'INV'", company, orderIds),
         ]);
         const byDoc = groupBy(lines, (l) => l.doc_id);
-        const docsBy = groupBy(docs, (d) => d.order_id);
-        const ewayBy = new Map(eways.map((e) => [e.order_id, e]));
+        const docsBy = groupBy(docs, (d) => saleOf(d));
+        const ewayBy = new Map(eways.map((e) => [saleOf(e), e]));
         await this.ensureParties(book, { customers: hs.map((h) => h.customer_id), items: lines.map((l) => l.item_id) });
         for (const h of hs) out.set(h.doc_id, { kind, doc: { h, lines: byDoc.get(h.doc_id) ?? [], document: pickDocument(docsBy.get(h.doc_id) ?? [], h.doc_no), eway: ewayBy.get(h.doc_id) ?? null } });
         break;
@@ -382,13 +405,16 @@ export class OwnerReaderService {
         const [allocations, tenders, orders] = await Promise.all([
           this.byIds<ReceiptAllocationRow>('customer', 'SELECT * FROM v_tally_receipt_allocations WHERE doc_id = ANY($1::uuid[]) ORDER BY doc_id, allocation_id', null, ids),
           this.byIds<ReceiptTenderRow>('customer', 'SELECT * FROM v_tally_receipt_tenders WHERE doc_id = ANY($1::uuid[]) ORDER BY doc_id, component_id', null, ids),
-          this.salesByIds(company, hs.map((h) => h.order_id).filter((x): x is string => !!x)),
+          this.salesByIds(company, hs.map((h) => h.order_id).filter((x): x is string => !!x)).then((sales) => this.allInvoices(company, sales)),
         ]);
         const allocBy = groupBy(allocations, (a) => a.doc_id);
         const tenderBy = groupBy(tenders, (t) => t.doc_id);
-        const orderBy = new Map(orders.map((o) => [o.doc_id, o]));
+        const salesBy = groupBy(orders, (o) => orderOf(o));
         await this.ensureParties(book, { customers: hs.map((h) => h.customer_id) });
-        for (const h of hs) out.set(h.doc_id, { kind, doc: { h, allocations: allocBy.get(h.doc_id) ?? [], tenders: tenderBy.get(h.doc_id) ?? [], order: h.order_id ? orderBy.get(h.order_id) ?? null : null } });
+        for (const h of hs) {
+          const sales = (h.order_id && salesBy.get(h.order_id)) || [];
+          out.set(h.doc_id, { kind, doc: { h, allocations: allocBy.get(h.doc_id) ?? [], tenders: tenderBy.get(h.doc_id) ?? [], order: sales[0] ?? null, ...(sales.length > 1 ? { parts: sales } : {}) } });
+        }
         break;
       }
       case 'PURCHASE': {
@@ -419,7 +445,7 @@ export class OwnerReaderService {
           this.byIds<CreditNoteAllocationRow>('customer', 'SELECT * FROM v_tally_credit_note_allocations WHERE doc_id = ANY($1::uuid[]) ORDER BY doc_id, created_at', null, ids),
           inspections.length ? this.byIds<ReturnLineRow>('inventory', 'SELECT * FROM v_tally_return_lines WHERE company_id = $1 AND inspection_id = ANY($2::uuid[])', company, inspections) : Promise.resolve([]),
           this.byIds<CreditNoteDocumentRow>('compliance', CREDIT_NOTE_DOCUMENTS, null, ids),
-          this.salesByIds(company, hs.map((h) => h.order_id).filter((x): x is string => !!x)),
+          this.salesByIds(company, hs.map(noteSale).filter((x): x is string => !!x)),
         ]);
         const lineBy = groupBy(lines, (l) => l.doc_id);
         const allocBy = groupBy(allocations, (a) => a.doc_id);
@@ -428,9 +454,10 @@ export class OwnerReaderService {
         const orderBy = new Map(orders.map((o) => [o.doc_id, o]));
         await this.ensureParties(book, { customers: hs.map((h) => h.customer_id), items: lines.map((l) => l.item_id) });
         for (const h of hs) {
+          const against = noteSale(h);
           out.set(h.doc_id, {
             kind,
-            doc: { h, lines: lineBy.get(h.doc_id) ?? [], allocations: allocBy.get(h.doc_id) ?? [], returns: h.inspection_id ? returnBy.get(h.inspection_id) ?? [] : [], document: docBy.get(h.doc_id) ?? null, order: h.order_id ? orderBy.get(h.order_id) ?? null : null },
+            doc: { h, lines: lineBy.get(h.doc_id) ?? [], allocations: allocBy.get(h.doc_id) ?? [], returns: h.inspection_id ? returnBy.get(h.inspection_id) ?? [] : [], document: docBy.get(h.doc_id) ?? null, order: against ? orderBy.get(against) ?? null : null },
           });
         }
         break;
@@ -569,18 +596,18 @@ export class OwnerReaderService {
    * Every number issued in [from, to] of a series and year that may still be queued. A legal jump left no document, so it never
    * blocks; nor does a document cancelled or reversed, which is never queued now (one queued before has its job, and that is waited
    * for). An invoice is cancelled when its order is: an IRN cancelled alone changes nothing of the sale. One the order does not
-   * show as its own goes by the document. At most 2,000 numbers, their orders by id.
+   * show as its own goes by the document. At most 2,000 numbers, their sales by id (an order with several invoices has a sale for each).
    */
   async issuedBetween(companyId: string, seriesKey: string, fy: string, from: number, to: number): Promise<{ series_no: number }[]> {
     if (seriesKey === 'CN') {
       return this.readers.query('customer', 'SELECT series_no FROM v_tally_credit_notes WHERE company_id = $1 AND fy = $2 AND series_no BETWEEN $3 AND $4 AND doc_no IS NOT NULL AND NOT cancelled AND upper(doc_no) LIKE $5 ORDER BY series_no LIMIT 2000', [companyId, fy, from, to, ownCreditNotes(companyId)]);
     }
-    const issued = await this.readers.query<{ series_no: number; order_id: string; cancelled_at: Date | null }>(
-      'compliance', 'SELECT series_no, order_id, cancelled_at FROM v_tally_invoice_documents WHERE company_id = $1 AND series_key = $2 AND fy = $3 AND series_no BETWEEN $4 AND $5 ORDER BY series_no LIMIT 2000', [companyId, seriesKey, fy, from, to],
+    const issued = await this.readers.query<{ series_no: number; order_id: string; doc_id?: string; cancelled_at: Date | null }>(
+      'compliance', 'SELECT series_no, order_id, doc_id, cancelled_at FROM v_tally_invoice_documents WHERE company_id = $1 AND series_key = $2 AND fy = $3 AND series_no BETWEEN $4 AND $5 ORDER BY series_no LIMIT 2000', [companyId, seriesKey, fy, from, to],
     );
-    const orders = await this.byIds<{ doc_id: string; cancelled: boolean }>('order', `SELECT doc_id, cancelled FROM v_tally_sales WHERE company_id = $1 AND doc_id = ANY($2::uuid[]) LIMIT ${ID_CHUNK}`, companyId, issued.map((i) => i.order_id));
+    const orders = await this.byIds<{ doc_id: string; cancelled: boolean }>('order', `SELECT doc_id, cancelled FROM v_tally_sales WHERE company_id = $1 AND doc_id = ANY($2::uuid[]) LIMIT ${ID_CHUNK}`, companyId, issued.map(saleOf));
     const cancelled = new Map(orders.map((o) => [o.doc_id, !!o.cancelled]));
-    return issued.filter((i) => !(cancelled.get(i.order_id) ?? !!i.cancelled_at));
+    return issued.filter((i) => !(cancelled.get(saleOf(i)) ?? !!i.cancelled_at));
   }
 }
 

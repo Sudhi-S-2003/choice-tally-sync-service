@@ -5429,6 +5429,29 @@ it('5-5 one ledger\'s balance: a person asks for one; the weekly check off hours
   expect(row.found === false && row.closing === null, 'not in Tally: found false');
 });
 
+it('5-5 the weekly balance check asks by Tally\'s own spelling: a name with extra spaces is found, and the row of the older name goes', async () => {
+  const w = await world();
+  await helloLight(w.a, 'CTL', w.tally);
+  const conn = await connOf(w.a, 'CTL');
+  const inTally = 'Hotel  Sea Pearl';
+  w.tally.openingLedgers.delete('Hotel Sea Pearl');
+  w.tally.openingLedgers.set(inTally, 250);
+  w.readers.views.get('v_tally_customer_balances')!.find((r) => r.customer_id === tid('cust-CTL'))!.current_outstanding = 250;
+  // As a check before Tally's names were read left it: asked by the app's spelling, not found
+  await w.db.tallyLedgerBalance.create({ data: { companyId: 'CTL', mode: conn.mode, ledger: 'Hotel Sea Pearl', kind: 'CUSTOMER', subjectId: tid('cust-CTL'), found: false, differs: true, readAt: new Date() } });
+  await w.db.tallyPullCursor.deleteMany({ where: { companyId: 'CTL', stream: 'MASTERS' } });
+  await w.db.tallyPullCursor.create({ data: { companyId: 'CTL', mode: conn.mode, epoch: conn.epoch, stream: 'MASTERS', tile: '', rows: 1, lastAt: new Date() } });
+  await w.db.tallyMasterName.deleteMany({ where: { companyId: 'CTL', type: 'LEDGER', name: 'Hotel Sea Pearl' } });
+  await w.db.tallyMasterName.create({ data: { companyId: 'CTL', type: 'LEDGER', name: inTally, runId: randomUUID(), seenAt: new Date() } });
+  expect(await w.a.ledgerBalances.markWeek(conn, new Date()), 'set going');
+  const rows = await w.db.tallyLedgerBalance.findMany({ where: { companyId: 'CTL', subjectId: tid('cust-CTL') } });
+  expect(rows.length === 1 && rows[0].ledger === inTally && !!rows[0].dueAt, `one row, by Tally's spelling (${rows.map((r: any) => r.ledger).join(' | ')})`);
+  await w.a.reads.schedule(conn, new Date());
+  await serveReads(w.a, 'CTL', w.tally);
+  const row = await w.db.tallyLedgerBalance.findFirst({ where: { companyId: 'CTL', ledger: inTally } });
+  expect(row.found && Number(row.closing) === -250 && Number(row.app) === -250 && !row.differs, `found and equal (${row.found} ${row.closing} ${row.app})`);
+});
+
 
 // ---------------------------------------------------------------------------
 // 0.2.0 step 5-6: voucher-type completeness (TALLY-DATA-CHECK 6l)

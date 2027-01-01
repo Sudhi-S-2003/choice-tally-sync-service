@@ -555,6 +555,7 @@ model TallyJob {
   // Write-backs still to make: the partial tally_jobs_write_back_pending_idx (seq) WHERE "writeBack" = 'PENDING', in the migration's
   // hand-kept part (0.2.0 step 5-17; Prisma 5 cannot declare a partial index)
   @@index([docNo(ops: raw("gin_trgm_ops"))], type: Gin, map: "tally_jobs_doc_no_trgm") // Search
+  @@index([tallyNumber(ops: raw("gin_trgm_ops")), voucherNo(ops: raw("gin_trgm_ops"))], type: Gin, map: "tally_jobs_numbers_trgm") // Search by the number Tally gave; GIN serves either column alone
   @@index([party(ops: raw("gin_trgm_ops"))], type: Gin, map: "tally_jobs_party_trgm")
   @@index([ref(ops: raw("gin_trgm_ops"))], type: Gin, map: "tally_jobs_ref_trgm") // Search by ERP reference (the ref holds the document id)
   @@map("tally_jobs")

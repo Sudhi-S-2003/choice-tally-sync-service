@@ -490,11 +490,12 @@ export class ConsoleReadService {
   }
 
   /**
-   * Every word must appear in the number, party, document id, ref or kind label; newest first, or newest document first with
+   * Every word must appear in a number (the app's or Tally's), party, document id, ref or kind label, brackets aside, as a row shows
+   * its number: "FI-9008 (ORD-2027-0013)"; newest first, or newest document first with
    * document dates. Read to a fixed depth behind its cursor (searchJobIds).
    */
   async search(companyId: string, q: SearchQuery): Promise<Page<ReturnType<typeof jobRow>>> {
-    const words = (q.q ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, SEARCH_WORDS);
+    const words = (q.q ?? '').toLowerCase().split(/[\s()]+/).filter(Boolean).slice(0, SEARCH_WORDS);
     const limit = q.limit ?? 50;
     if (!words.length) return { items: [], pagination: { limit, totalItems: null }, nextCursor: null };
     const mode = this.connections.modeOf(await this.connections.active(companyId));

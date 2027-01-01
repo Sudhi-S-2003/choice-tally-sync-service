@@ -899,6 +899,9 @@ CREATE INDEX "tally_jobs_state_leaseExpiresAt_idx" ON "tally_jobs"("state", "lea
 CREATE INDEX "tally_jobs_doc_no_trgm" ON "tally_jobs" USING GIN ("docNo" gin_trgm_ops);
 
 -- CreateIndex
+CREATE INDEX "tally_jobs_numbers_trgm" ON "tally_jobs" USING GIN ("tallyNumber" gin_trgm_ops, "voucherNo" gin_trgm_ops);
+
+-- CreateIndex
 CREATE INDEX "tally_jobs_party_trgm" ON "tally_jobs" USING GIN ("party" gin_trgm_ops);
 
 -- CreateIndex

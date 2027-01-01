@@ -28,10 +28,10 @@ export const jobOrder = (r: Pick<JobRange, 'from' | 'to'>): Prisma.Sql =>
   datedRange(r) ? Prisma.sql`t."companyId" DESC, t.mode DESC, t."docDate" DESC, t.seq DESC` : Prisma.sql`t."companyId" DESC, t.mode DESC, t.seq DESC`;
 
 /**
- * Jobs with every word in their number, party, reference or kind's label, newest first: the ids of the first `take`. As
+ * Jobs with every word in their numbers (the app's and the one Tally gave), party, reference or kind's label, newest first: the ids of the first `take`. As
  * notification's searchList, each way of finding them is read to a fixed depth:
  *  1. the first SEARCH_WINDOW jobs of the range: the answer when they hold the page, or are all there are;
- *  2. else by the indexes, for the word that finds fewest (one that names no kind, the longest): the trigram ones on the number,
+ *  2. else by the indexes, for the word that finds fewest (one that names no kind, the longest): the trigram ones on the numbers,
  *     the party and the reference, and the jobs of the kinds it names, when neither brings more than SEARCH_HITS;
  *  3. else the first SEARCH_FAR jobs;
  *  4. else 400 SEARCH_TOO_BROAD: document dates or another word find them.
@@ -65,7 +65,7 @@ export async function searchJobIds(db: Db, range: JobRange, words: string[], tak
   const bounds = jobBounds(range);
   const order = datedRange(range) ? Prisma.sql`"docDate" DESC, seq DESC` : Prisma.sql`seq DESC`;
   const columns = Prisma.sql`t.id, t."companyId", t.mode, t.kind, t."docDate", t.seq,
-               t."docNo" || ' ' || COALESCE(t.party, '') || ' ' || t.ref || ' ' || ${LABEL} AS words`;
+               t."docNo" || ' ' || COALESCE(t."tallyNumber", '') || ' ' || COALESCE(t."voucherNo", '') || ' ' || COALESCE(t.party, '') || ' ' || t.ref || ' ' || ${LABEL} AS words`;
   const said = Prisma.join(words.map((w) => Prisma.sql`t.words ILIKE ${`%${escapeLike(w)}%`}`), ' AND ');
   const hit = word.length >= 3 ? said : Prisma.sql`t.kind::text = ANY(${kinds}::text[]) AND ${said}`;
 
@@ -82,7 +82,7 @@ export async function searchJobIds(db: Db, range: JobRange, words: string[], tak
 
   const like = `%${escapeLike(word)}%`;
   const ways = [
-    ...(word.length >= 3 ? [Prisma.sql`(SELECT ${columns} FROM tally_jobs t WHERE t."docNo" ILIKE ${like} OR t.party ILIKE ${like} OR t.ref ILIKE ${like} LIMIT ${depth.hits + 1}::int)`] : []),
+    ...(word.length >= 3 ? [Prisma.sql`(SELECT ${columns} FROM tally_jobs t WHERE t."docNo" ILIKE ${like} OR t."tallyNumber" ILIKE ${like} OR t."voucherNo" ILIKE ${like} OR t.party ILIKE ${like} OR t.ref ILIKE ${like} LIMIT ${depth.hits + 1}::int)`] : []),
     ...(kinds.length
       ? [Prisma.sql`(SELECT ${columns} FROM tally_jobs t WHERE t."companyId" = ${range.companyId} AND t.mode = ${range.mode}::"TallyMode" AND t.kind = ANY(${kinds}::text[]::"TallyJobKind"[]) LIMIT ${depth.hits + 1}::int)`]
       : []),

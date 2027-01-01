@@ -45,7 +45,7 @@ export class FilterPlans {
       this.n += 1;
       const filled: Record<string, unknown> = {};
       for (const c of columns) {
-        filled[c.name] = c.label ?? (c.type === 'ARRAY' ? [] : /json/.test(c.type) ? '{}' : /int|numeric|double/.test(c.type) ? 1 : c.type === 'boolean' ? false : /timestamp/.test(c.type) ? new Date().toISOString() : c.type === 'date' ? '2026-11-20' : `${c.name}-${this.n}`);
+        filled[c.name] = c.label ?? (c.type === 'ARRAY' ? [] : /json/.test(c.type) ? '{}' : /int|numeric|double/.test(c.type) ? 1 : c.type === 'boolean' ? false : /timestamp/.test(c.type) ? new Date().toISOString() : c.type === 'date' ? '2026-11-20' : c.type === 'uuid' ? `00000000-0000-7000-8000-${String(this.n).padStart(12, '0')}` : `${c.name}-${this.n}`);
       }
       const values = { ...filled, ...row };
       const names = Object.keys(values);

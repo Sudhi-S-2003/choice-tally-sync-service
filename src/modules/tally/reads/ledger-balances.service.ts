@@ -11,7 +11,7 @@ import { round2 } from '../domain/calc';
 import { Names } from '../domain/mapping';
 import type { LedgerBalanceEntry } from '../domain/reconcile';
 import type { CustomerRow, SupplierRow } from '../domain/types';
-import { MappingService } from '../mapping/mapping.service';
+import { MappingService, spellingOf } from '../mapping/mapping.service';
 import { hasKind, PullRequestsService } from '../pull/requests.service';
 import { withCompanyLock } from '../queue/company-lock';
 import { OwnerReaderService, PAGE } from '../sources/owner-reader.service';
@@ -155,10 +155,10 @@ export class LedgerBalancesService {
     }
   }
 
-  /** Every customer's and supplier's ledger marked due, page by page; the number marked. */
+  /** Every customer's and supplier's ledger marked due under Tally's own spelling of its name, page by page; the number marked. */
   private async markAll(conn: TallyConnection, now: Date): Promise<number> {
-    const [row, overrides] = await Promise.all([this.mapping.ensure(this.prisma, conn.companyId), this.mapping.overrides(this.prisma, conn.companyId)]);
-    const names = new Names({ companyId: conn.companyId, mapping: this.mapping.toData(row), settings: { officeCashLedger: null, mdCashLedger: null, discountLedger: null, freightLedger: null, companyStateCode: null }, overrides });
+    const [row, overrides, known] = await Promise.all([this.mapping.ensure(this.prisma, conn.companyId), this.mapping.overrides(this.prisma, conn.companyId), this.mapping.known(this.prisma, conn.companyId, conn.mode)]);
+    const names = new Names({ spelling: spellingOf(known), companyId: conn.companyId, mapping: this.mapping.toData(row), settings: { officeCashLedger: null, mdCashLedger: null, discountLedger: null, freightLedger: null, companyStateCode: null }, overrides });
     let marked = 0;
     for (const kind of ['CUSTOMER', 'SUPPLIER'] as const) {
       const idCol = kind === 'CUSTOMER' ? 'customer_id' : 'supplier_id';
@@ -177,16 +177,27 @@ export class LedgerBalancesService {
     return marked;
   }
 
-  /** One page of ledgers due, in one statement: a row already there keeps what it read, and is due again. */
+  /**
+   * One page of ledgers due: a row already there keeps what it read, and is due again. A customer's or supplier's row under an older
+   * name goes, so the list never says Tally lacks a ledger that is now read by its right name.
+   */
   private async markDue(conn: Pick<TallyConnection, 'companyId' | 'mode'>, kind: 'CUSTOMER' | 'SUPPLIER', rows: { ledger: string; subjectId: string }[], now: Date): Promise<number> {
     if (!rows.length) return 0;
     const byLedger = new Map(rows.map((r) => [r.ledger, r]));
     const list = [...byLedger.values()];
-    return this.prisma.$executeRaw`/* balances-due */
+    const ledgers = list.map((r) => r.ledger);
+    const subjects = list.map((r) => r.subjectId);
+    const [, marked] = await this.prisma.$transaction([
+      this.prisma.$executeRaw`/* balances-renamed */
+      DELETE FROM tally_ledger_balances b USING unnest(${ledgers}::text[], ${subjects}::text[]) AS x(ledger, subject)
+       WHERE b."companyId" = ${conn.companyId} AND b.mode = ${conn.mode}::"TallyMode" AND b.kind = ${kind} AND b."subjectId" = x.subject::uuid AND b.ledger <> x.ledger`,
+      this.prisma.$executeRaw`/* balances-due */
       INSERT INTO tally_ledger_balances ("companyId", mode, ledger, kind, "subjectId", "dueAt", "updatedAt")
       SELECT ${conn.companyId}, ${conn.mode}::"TallyMode", x.ledger, ${kind}, x.subject::uuid, ${now}::timestamptz, ${now}::timestamptz
-        FROM unnest(${list.map((r) => r.ledger)}::text[], ${list.map((r) => r.subjectId)}::text[]) AS x(ledger, subject)
-      ON CONFLICT ("companyId", mode, ledger) DO UPDATE SET kind = EXCLUDED.kind, "subjectId" = EXCLUDED."subjectId", "dueAt" = EXCLUDED."dueAt", "updatedAt" = EXCLUDED."updatedAt"`;
+        FROM unnest(${ledgers}::text[], ${subjects}::text[]) AS x(ledger, subject)
+      ON CONFLICT ("companyId", mode, ledger) DO UPDATE SET kind = EXCLUDED.kind, "subjectId" = EXCLUDED."subjectId", "dueAt" = EXCLUDED."dueAt", "updatedAt" = EXCLUDED."updatedAt"`,
+    ]);
+    return marked;
   }
 
   /**

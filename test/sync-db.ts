@@ -4613,17 +4613,22 @@ it('4-1 a receipt set against an unnumbered sale waits until the sale\'s bill ta
   expect(sent.state === 'SYNCED' && !!r && billIn(r.xml, N) && !billIn(r.xml, x.id), `after the rename: set against bill 1 (${sent.state} ${sent.heldReason})`);
 });
 
-it('one invoice per godown, numbered by Tally: each takes its own number, told for its own document, and its own IRN; the order\'s receipt waits until both bills have their names, then goes against each', async () => {
-  const w = await world();
-  await numberingIs(w.a, 'CTL', w.tally, 'Automatic');
-  w.tally.suffix = 'YEAR';
-  // Order SO-1 with two invoices: the first has the order's id, the second an id of its own; compliance has a document for each
+/** Order SO-1 with two invoices, one per godown: the first has the order's id, the second an id of its own; compliance has a document for each. */
+function twoInvoices(w: World) {
   const [x, y] = [unnumbered(w, 1), unnumbered(w, 2)];
   const order = { order_no: 'SO-1', order_id: x.id, part_count: 2 };
   Object.assign(x.head, order, { part_no: 1, godown_id: tid('gdn-chk') });
   Object.assign(y.head, order, { part_no: 2, godown_id: tid('gdn-wm') });
   Object.assign(x.doc, { doc_id: x.id, part_no: 1 });
   Object.assign(y.doc, { order_id: x.id, doc_id: y.id, part_no: 2 });
+  return [x, y];
+}
+
+it('one invoice per godown, numbered by Tally: each takes its own number, told for its own document, and its own IRN; the order\'s receipt waits until both bills have their names, then goes against each', async () => {
+  const w = await world();
+  await numberingIs(w.a, 'CTL', w.tally, 'Automatic');
+  w.tally.suffix = 'YEAR';
+  const [x, y] = twoInvoices(w);
   const rid = tid('rct-godowns');
   const rRef = `choice-erp:CTL:RECEIPT:${rid}`;
   w.readers.add('v_tally_receipts', { company_id: 'CTL', doc_id: rid, doc_no: null, customer_id: tid('cust-CTL'), order_id: x.id, context: 'COUNTER', total: x.total + y.total, at: new Date(Date.now() - HOUR), ready: true, key: '' });
@@ -4656,6 +4661,30 @@ it('one invoice per godown, numbered by Tally: each takes its own number, told f
   expect((await jobOf(w, rRef)).state === 'SYNCED' && !!r && billIn(r.xml, nx) && billIn(r.xml, ny) && !billIn(r.xml, x.id) && r.xml.indexOf(`<NAME>${nx}</NAME>`) < r.xml.indexOf(`<NAME>${ny}</NAME>`), 'the receipt: set against both, the first invoice first');
   await scanNow(w.a);
   expect((await jobsOf(w, x.ref)).length === 2 && (await jobsOf(w, y.ref)).length === 2 && (await jobsOf(w, rRef)).length === 1, 'scanned again: nothing new');
+});
+
+it('the night check with two invoices of one order, one with its number in the app and one without: clean while Tally holds both; the unnumbered one deleted there is found alone, by its own name', async () => {
+  const w = await world();
+  await numberingIs(w.a, 'CTL', w.tally, 'Automatic');
+  w.tally.suffix = 'YEAR';
+  const [x, y] = twoInvoices(w);
+  await scanNow(w.a);
+  await drain(w.a, 'CTL', w.tally);
+  const ny = (await jobOf(w, y.ref)).tallyNumber as string;
+  // The first invoice's number and IRN reached the app and its bill is renamed; the second's number has not
+  complianceHas(x, (await jobOf(w, x.ref)).tallyNumber, 'IRN-CHK');
+  await scanNow(w.a);
+  await drain(w.a, 'CTL', w.tally);
+  const both = await nightly(w);
+  expect(both.state === 'DONE' && both.clean && both.verified === 2 && !both.vouchers.length && !both.parties.length && (await diffsOf(w)).length === 0, `both there: clean (${both.state} ${both.failedReason ?? ''} ${both.verified} ${JSON.stringify([both.vouchers, both.parties, both.items])})`);
+  await new Promise((r) => setTimeout(r, 20));
+  w.tally.delete(w.tally.holding(y.ref)[0].masterId);
+  const gone = await nightly(w);
+  const found = await diffsOf(w);
+  expect(gone.state === 'DONE' && !gone.clean && found.length === 1 && found[0].kind === 'DELETED' && found[0].jobRef === y.ref && found[0].docNo === 'SO-1, invoice 2 of 2' && found[0].number === ny, `the second alone is missing (${JSON.stringify(found.map((d: any) => [d.kind, d.docNo, d.number]))})`);
+  const day = gone.vouchers as { voucherType: string; appCount: number; tallyCount: number; appTotal: number; tallyTotal: number; cause: string }[];
+  expect(day.length === 1 && day[0].appCount === 2 && day[0].tallyCount === 1 && Math.abs(day[0].appTotal - day[0].tallyTotal - y.total) < 0.005, `the day is short of the second invoice's own total (${JSON.stringify(day)})`);
+  expect(w.tally.holding(x.ref).length === 1 && (await jobsOf(w, y.ref)).length === 1, 'the first is left alone; nothing is sent again by itself');
 });
 
 // 0.2.0 step 5-1: a Tally number is unique per series and financial year. The bill's rename (4-1) takes Tally's number only when it

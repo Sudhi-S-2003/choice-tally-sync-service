@@ -1155,6 +1155,11 @@ it('every document produces balanced XML in its voucher type', async () => {
   }
   const adj = V.stockDocVoucher(b, { h: { company_id: 'CTL', doc_id: tid('sd1'), doc_no: 'ADJ-1', kind: 'ADJUSTMENT', source: 'MANUAL', reason: 'SHORT_FOUND', note: null, godown_id: tid('gdn-chk'), at, ready: true, key: '' }, lines: [{ line_id: tid('x'), doc_id: tid('sd1'), item_id: tid('item-1'), qty: -1, tally_stock_item: null }], cost: [{ line_id: tid('x'), doc_id: tid('sd1'), value: -48.75 }] })!;
   expect(adj.voucherType === 'Stock Journal' && balanced(adj.xml) && adj.xml.includes('INVENTORYENTRIESOUT.LIST'), 'adjustment out');
+  // A stock count: one journal for the whole document, what was over in and what was short out, each under the name of the godown counted
+  const count = (godown: string) => parseVoucher(V.stockDocVoucher(b, { h: { company_id: 'CTL', doc_id: tid(`sc-${godown}`), doc_no: 'ADJ-2', kind: 'ADJUSTMENT', source: 'STOCK_COUNT', reason: 'COUNT_VARIANCE', note: 'SC-1', godown_id: tid(godown), at, ready: true, key: '' }, lines: [-1, 2].map((qty) => ({ line_id: tid(`sc${qty}`), doc_id: tid(`sc-${godown}`), item_id: tid('item-1'), qty, tally_stock_item: null })), cost: [-1, 2].map((qty) => ({ line_id: tid(`sc${qty}`), doc_id: tid(`sc-${godown}`), value: qty * 48.75 })) })!.xml);
+  const counted = (godown: string) => count(godown).stock.map((s) => [s.item, s.qty, s.amount].join(' ')).sort().join('; ');
+  const sugar = (name: string) => `${name} -1 48.75; ${name} 2 -97.5`;
+  expect(counted('gdn-chk') === sugar('Sugar 1kg') && counted('gdn-wm') === sugar('WM-Sugar 1kg'), `a count's journal, per godown (${counted('gdn-chk')} | ${counted('gdn-wm')})`);
   const wo = V.stockDocVoucher(b, { h: { company_id: 'CTL', doc_id: tid('sd2'), doc_no: 'WO-1', kind: 'WRITE_OFF', source: 'MANUAL', reason: 'DAMAGED', note: null, godown_id: tid('gdn-chk'), at, ready: true, key: '' }, lines: [{ line_id: tid('y'), doc_id: tid('sd2'), item_id: tid('item-1'), qty: 1, tally_stock_item: null }], cost: [{ line_id: tid('y'), doc_id: tid('sd2'), value: 48.75 }] })!;
   expect(balanced(wo.xml) && wo.xml.includes('INVENTORYENTRIESOUT.LIST'), 'write-off goes out');
   const refund = V.refundVoucher(b, { company_id: 'CTL', doc_id: tid('cn-1'), cn_no: 'CTL/CN-281/26-27', customer_id: tid('cust-1'), cash_refunded: 20, at, ready: true, cancelled: false, key: '' });
